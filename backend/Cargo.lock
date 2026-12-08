@@ -1476,7 +1476,7 @@ dependencies = [
  "axum-extra",
  "chrono",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http-body-util",
  "lettre",
  "mysuite-payroll",
