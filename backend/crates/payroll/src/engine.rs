@@ -1,4 +1,6 @@
-use crate::rules::{Bracket, Contribution, ContributionBase, RoundingMode, RuleSet};
+use crate::rules::{
+    Bracket, Contribution, ContributionBase, PriorYearTreatment, RoundingMode, RuleSet,
+};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,49 @@ pub enum PayrollError {
     InvalidRate(String),
     #[error("paramètre d'impôt invalide : {0}")]
     InvalidTaxParam(String),
+    #[error("rappel de salaire « {0} » invalide : {1}")]
+    InvalidBackPay(String, String),
+    #[error(
+        "rappel de salaire « {0} » : période d'origine dans un exercice fiscal antérieur, mais le jeu de règles ne définit pas son traitement (back_pay.prior_fiscal_year) : faire définir et approuver ce traitement, ou annuler le rappel"
+    )]
+    PriorYearNotConfigured(String),
+    #[error(
+        "aucun taux de change {0} → {1} dans le jeu de règles (fx.rates) : le faire définir et approuver"
+    )]
+    MissingExchangeRate(String, String),
+    #[error("présence invalide : {0} jour(s) sur {1}")]
+    InvalidPresence(u32, u32),
+    #[error("jours de prorata fixes invalides (1 à 31)")]
+    InvalidProration,
+    #[error("heures supplémentaires : {0}")]
+    InvalidOvertime(String),
+    #[error(
+        "retenues d'avances et prêts ({0}) supérieures à la limite du jeu de règles ({1}, loans.max_share_of_net) : étaler ou différer une échéance"
+    )]
+    LoanCapExceeded(Decimal, Decimal),
+}
+
+/// Rappel de salaire : arriéré dû pour une période passée, payé dans la période de paie courante.
+/// Conserve obligatoirement la période d'origine, la date de paiement et le montant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackPay {
+    pub id: String,
+    pub label: String,
+    pub amount: Decimal,
+    /// Première période d'origine (année, mois).
+    pub origin_from: (i32, u32),
+    /// Dernière période d'origine (année, mois).
+    pub origin_to: (i32, u32),
+    /// Date de paiement (AAAA-MM-JJ) ; le mois de paiement est celui de la période de paie.
+    pub paid_on: String,
+}
+
+fn fiscal_year(ym: (i32, u32), start_month: u32) -> i32 {
+    if ym.1 >= start_month { ym.0 } else { ym.0 - 1 }
+}
+
+fn ym_label(ym: (i32, u32)) -> String {
+    format!("{:04}-{:02}", ym.0, ym.1)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +86,61 @@ pub struct PayrollInput {
     /// Minimum salarial mensuel applicable à l'employé (ex. SMIG de sa classe), si connu.
     #[serde(default)]
     pub minimum_wage: Option<Decimal>,
+    /// Période de paie (année, mois) ; requise s'il y a des rappels de salaire.
+    #[serde(default)]
+    pub period: Option<(i32, u32)>,
+    /// Rappels de salaire payés dans cette période.
+    #[serde(default)]
+    pub back_pays: Vec<BackPay>,
+    /// Conversion de devise appliquée au salaire de base (trace d'audit, non utilisée par le calcul).
+    #[serde(default)]
+    pub conversion: Option<Conversion>,
+    /// Jours calendaires de présence et jours du mois (entrée ou sortie en cours de mois) ; `None` = mois complet.
+    #[serde(default)]
+    pub presence: Option<(u32, u32)>,
+    /// Heures supplémentaires approuvées du mois.
+    #[serde(default)]
+    pub overtime: Vec<OvertimeHours>,
+}
+
+/// Heures supplémentaires d'un palier (`id` : saisie d'origine, pour la traçabilité).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OvertimeHours {
+    pub id: String,
+    pub tier: String,
+    pub hours: Decimal,
+}
+
+/// Trace de la conversion du salaire de base : montant d'origine, devises et taux utilisés.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Conversion {
+    pub original_amount: Decimal,
+    pub from: String,
+    pub to: String,
+    pub rate: Decimal,
+}
+
+/// Convertit `amount` de `from` vers `to` avec les taux du jeu de règles, arrondi selon ce jeu.
+/// Même devise : montant inchangé, taux 1. Taux absent ou non positif : erreur.
+pub fn convert_amount(
+    amount: Decimal,
+    from: &str,
+    to: &str,
+    rules: &RuleSet,
+) -> Result<(Decimal, Decimal), PayrollError> {
+    if from.eq_ignore_ascii_case(to) {
+        return Ok((amount, Decimal::ONE));
+    }
+    match rules.fx.rates.get(&from.to_ascii_uppercase()) {
+        Some(r) if *r > Decimal::ZERO => Ok((
+            round(amount * *r, rules.rounding_scale, rules.rounding_mode),
+            *r,
+        )),
+        _ => Err(PayrollError::MissingExchangeRate(
+            from.to_string(),
+            to.to_string(),
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +310,35 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
     if input.base_salary < Decimal::ZERO {
         return Err(PayrollError::NegativeAmount("salaire de base".into()));
     }
-    let base_salary = round(input.base_salary, scale, mode);
+    // Prorata : fraction (présents, diviseur) ; mois complet ou méthode « none » = pas de prorata.
+    let fraction: Option<(u32, u32)> = match input.presence {
+        Some((p, m)) if p == 0 || p > m || m == 0 => {
+            return Err(PayrollError::InvalidPresence(p, m));
+        }
+        Some((p, m)) if p < m => match rules.proration.mode {
+            crate::rules::ProrationMode::None => None,
+            crate::rules::ProrationMode::CalendarDays => Some((p, m)),
+            crate::rules::ProrationMode::FixedDays => {
+                let f = rules.proration.fixed_days;
+                if !(1..=31).contains(&f) {
+                    return Err(PayrollError::InvalidProration);
+                }
+                Some((p.min(f), f))
+            }
+        },
+        _ => None,
+    };
+    let prorate = |v: Decimal| match fraction {
+        Some((p, d)) => v * Decimal::from(p) / Decimal::from(d),
+        None => v,
+    };
+    let prorata_note = fraction.map(|(p, d)| {
+        format!(
+            "Prorata {p}/{d} jours (salaire mensuel {})",
+            input.base_salary
+        )
+    });
+    let base_salary = round(prorate(input.base_salary), scale, mode);
     lines.push(PayLine {
         kind: LineKind::Earning,
         code: "BASE".into(),
@@ -218,7 +346,7 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
         base: None,
         rate: None,
         amount: base_salary,
-        note: None,
+        note: prorata_note,
     });
 
     let mut gross = base_salary;
@@ -226,7 +354,15 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
         if a.amount < Decimal::ZERO {
             return Err(PayrollError::NegativeAmount(a.code.clone()));
         }
-        let amount = round(a.amount, scale, mode);
+        let amount = round(
+            if rules.proration.prorate_allowances {
+                prorate(a.amount)
+            } else {
+                a.amount
+            },
+            scale,
+            mode,
+        );
         gross += amount;
         lines.push(PayLine {
             kind: LineKind::Earning,
@@ -239,9 +375,182 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
         });
     }
 
+    // Heures supplémentaires : taux horaire = salaire mensuel complet / diviseur, × coefficient du palier.
+    let mut overtime_total = Decimal::ZERO;
+    if !input.overtime.is_empty() {
+        let ot = &rules.overtime;
+        let bad = |m: String| PayrollError::InvalidOvertime(m);
+        let divisor = ot
+            .monthly_hours_divisor
+            .filter(|d| *d > Decimal::ZERO)
+            .ok_or_else(|| {
+                bad("aucun diviseur horaire (overtime.monthly_hours_divisor) dans le jeu de règles : le faire définir et approuver".into())
+            })?;
+        let hourly = input.base_salary / divisor;
+        let mut total_hours = Decimal::ZERO;
+        for h in &input.overtime {
+            if h.hours <= Decimal::ZERO {
+                return Err(bad(format!(
+                    "palier {} : nombre d'heures non positif",
+                    h.tier
+                )));
+            }
+            let tier = ot.tiers.iter().find(|t| t.code == h.tier).ok_or_else(|| {
+                bad(format!(
+                    "palier « {} » absent du jeu de règles (overtime.tiers)",
+                    h.tier
+                ))
+            })?;
+            if tier.multiplier <= Decimal::ZERO {
+                return Err(bad(format!(
+                    "palier {} : coefficient non positif",
+                    tier.code
+                )));
+            }
+            total_hours += h.hours;
+            let amount = round(hourly * tier.multiplier * h.hours, scale, mode);
+            overtime_total += amount;
+            gross += amount;
+            lines.push(PayLine {
+                kind: LineKind::Earning,
+                code: format!("HS_{}", tier.code),
+                label: tier.label.clone(),
+                base: Some(round(hourly, scale, mode)),
+                rate: Some(tier.multiplier),
+                amount,
+                note: Some(format!(
+                    "{} h × taux horaire × {}",
+                    h.hours, tier.multiplier
+                )),
+            });
+        }
+        if let Some(max) = ot.max_hours_per_month
+            && total_hours > max
+        {
+            return Err(bad(format!(
+                "{total_hours} h dépassent le plafond mensuel paramétré ({max} h)"
+            )));
+        }
+    }
+
+    // Rappels de salaire : intégrés au brut du mois de paiement (traitement par défaut).
+    let mut separate_total = Decimal::ZERO;
+    let mut separate_tax = Decimal::ZERO;
+    let mut separate_rate = Decimal::ZERO;
+    let mut separate_in_contributions = true;
+    if !input.back_pays.is_empty() {
+        let bp_rule = &rules.back_pay;
+        if !(1..=12).contains(&bp_rule.fiscal_year_start_month) {
+            return Err(PayrollError::InvalidTaxParam(
+                "premier mois de l'exercice fiscal (1 à 12)".into(),
+            ));
+        }
+        for b in &input.back_pays {
+            let bad = |m: &str| PayrollError::InvalidBackPay(b.label.clone(), m.into());
+            let period = input
+                .period
+                .ok_or_else(|| bad("période de paie non fournie"))?;
+            if b.amount <= Decimal::ZERO {
+                return Err(bad("le montant doit être positif"));
+            }
+            if b.origin_from > b.origin_to {
+                return Err(bad("période d'origine inversée"));
+            }
+            if b.origin_to > period {
+                return Err(bad(
+                    "la période d'origine est postérieure à la période de paiement",
+                ));
+            }
+            let (fy_pay, s0) = (
+                fiscal_year(period, bp_rule.fiscal_year_start_month),
+                bp_rule.fiscal_year_start_month,
+            );
+            let (fy_from, fy_to) = (fiscal_year(b.origin_from, s0), fiscal_year(b.origin_to, s0));
+            if fy_from < fy_pay && fy_to >= fy_pay {
+                return Err(bad(
+                    "la période d'origine chevauche deux exercices fiscaux : scinder le rappel par exercice",
+                ));
+            }
+            let prior = fy_to < fy_pay;
+            let amount = round(b.amount, scale, mode);
+            let origin = if b.origin_from == b.origin_to {
+                ym_label(b.origin_from)
+            } else {
+                format!("{} à {}", ym_label(b.origin_from), ym_label(b.origin_to))
+            };
+            let mut treatment = "intégré à l'assiette imposable du mois de paiement".to_string();
+            if prior {
+                match &bp_rule.prior_fiscal_year {
+                    PriorYearTreatment::Block => {
+                        return Err(PayrollError::PriorYearNotConfigured(b.label.clone()));
+                    }
+                    PriorYearTreatment::CurrentMonth => {
+                        treatment = "exercice antérieur, traité comme un rappel courant (règle du jeu de règles)".into();
+                    }
+                    PriorYearTreatment::SeparateRate {
+                        rate,
+                        contributions_apply,
+                    } => {
+                        check_param("taux d'impôt distinct", *rate)?;
+                        if *rate > Decimal::ONE {
+                            return Err(PayrollError::InvalidTaxParam(
+                                "taux d'impôt distinct (≤ 1)".into(),
+                            ));
+                        }
+                        separate_total += amount;
+                        separate_rate = *rate;
+                        separate_in_contributions = *contributions_apply;
+                        treatment = format!(
+                            "exercice antérieur, impôt distinct à {} % hors barème progressif",
+                            (*rate * Decimal::from(100)).normalize()
+                        );
+                    }
+                }
+            }
+            gross += amount;
+            lines.push(PayLine {
+                kind: LineKind::Earning,
+                code: "RAPPEL".into(),
+                label: format!("Rappel de salaire : {}", b.label),
+                base: None,
+                rate: None,
+                amount,
+                note: Some(format!(
+                    "période d'origine {origin} ; payé le {} ; {treatment}",
+                    b.paid_on
+                )),
+            });
+        }
+        if separate_total > Decimal::ZERO {
+            separate_tax = round(separate_total * separate_rate, scale, mode);
+        }
+    }
+    let contribution_gross = (if separate_in_contributions {
+        gross
+    } else {
+        gross - separate_total
+    }) - if rules.overtime.excluded_from_contributions {
+        overtime_total
+    } else {
+        Decimal::ZERO
+    };
+    let tax_excluded = separate_total
+        + if rules.overtime.excluded_from_tax {
+            overtime_total
+        } else {
+            Decimal::ZERO
+        };
+
     let mut total_emp = Decimal::ZERO;
     for c in &rules.employee_contributions {
-        let p = contribution_amount(c, gross, base_salary, input.minimum_wage, scale, mode)?;
+        let p = contribution_amount(
+            c,
+            contribution_gross,
+            base_salary,
+            input.minimum_wage.map(&prorate),
+            scale,
+            mode,
+        )?;
         total_emp += p.amount;
         lines.push(PayLine {
             kind: LineKind::EmployeeContribution,
@@ -256,7 +565,14 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
 
     let mut total_er = Decimal::ZERO;
     for c in &rules.employer_contributions {
-        let p = contribution_amount(c, gross, base_salary, input.minimum_wage, scale, mode)?;
+        let p = contribution_amount(
+            c,
+            contribution_gross,
+            base_salary,
+            input.minimum_wage.map(&prorate),
+            scale,
+            mode,
+        )?;
         total_er += p.amount;
         lines.push(PayLine {
             kind: LineKind::EmployerContribution,
@@ -270,9 +586,9 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
     }
 
     let tax_base = if rules.tax_base_after_employee_contributions {
-        (gross - total_emp).max(Decimal::ZERO)
+        (gross - tax_excluded - total_emp).max(Decimal::ZERO)
     } else {
-        gross
+        gross - tax_excluded
     };
     let mut tax = Decimal::ZERO;
     if let Some(rule) = &rules.tax {
@@ -334,6 +650,19 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
         });
     }
 
+    if separate_tax > Decimal::ZERO {
+        tax += separate_tax;
+        lines.push(PayLine {
+            kind: LineKind::Tax,
+            code: "TAX_RAPPEL_ANT".into(),
+            label: "Impôt distinct sur rappels d'exercices antérieurs".into(),
+            base: Some(separate_total),
+            rate: Some(separate_rate),
+            amount: separate_tax,
+            note: None,
+        });
+    }
+
     let mut total_ded = Decimal::ZERO;
     for d in &input.deductions {
         if d.amount < Decimal::ZERO {
@@ -350,6 +679,22 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
             amount,
             note: None,
         });
+    }
+
+    if let Some(share) = rules.loans.max_share_of_net {
+        let loan_total: Decimal = lines
+            .iter()
+            .filter(|l| matches!(l.kind, LineKind::Deduction) && l.code.starts_with("LOAN_"))
+            .map(|l| l.amount)
+            .sum();
+        let limit = round(
+            (gross - total_emp - tax).max(Decimal::ZERO) * share.max(Decimal::ZERO),
+            scale,
+            mode,
+        );
+        if loan_total > limit {
+            return Err(PayrollError::LoanCapExceeded(loan_total, limit));
+        }
     }
 
     let net = gross - total_emp - tax - total_ded;
@@ -375,6 +720,11 @@ mod tests {
     /// Règles FICTIVES de test : aucune valeur ne correspond à une loi réelle.
     fn test_rules() -> RuleSet {
         RuleSet {
+            back_pay: crate::rules::BackPayRule::default(),
+            fx: Default::default(),
+            proration: Default::default(),
+            overtime: Default::default(),
+            loans: Default::default(),
             rounding_scale: 2,
             rounding_mode: RoundingMode::HalfUp,
             employee_contributions: vec![Contribution {
@@ -425,6 +775,11 @@ mod tests {
             deductions: vec![],
             dependents: 0,
             minimum_wage: None,
+            period: None,
+            back_pays: vec![],
+            conversion: None,
+            presence: None,
+            overtime: vec![],
         }
     }
 
@@ -574,6 +929,11 @@ mod tax_mechanics_tests {
         multiple: Option<Decimal>,
     ) -> RuleSet {
         RuleSet {
+            back_pay: crate::rules::BackPayRule::default(),
+            fx: Default::default(),
+            proration: Default::default(),
+            overtime: Default::default(),
+            loans: Default::default(),
             rounding_scale: 2,
             rounding_mode: RoundingMode::HalfUp,
             employee_contributions: vec![],
@@ -614,6 +974,11 @@ mod tax_mechanics_tests {
             deductions: vec![],
             dependents,
             minimum_wage: None,
+            period: None,
+            back_pays: vec![],
+            conversion: None,
+            presence: None,
+            overtime: vec![],
         }
     }
 
@@ -722,6 +1087,11 @@ mod minimum_wage_floor_tests {
 
     fn rules(floor: bool, ceiling: Option<Decimal>) -> RuleSet {
         RuleSet {
+            back_pay: crate::rules::BackPayRule::default(),
+            fx: Default::default(),
+            proration: Default::default(),
+            overtime: Default::default(),
+            loans: Default::default(),
             rounding_scale: 2,
             rounding_mode: RoundingMode::HalfUp,
             employee_contributions: vec![Contribution {
@@ -745,6 +1115,11 @@ mod minimum_wage_floor_tests {
             deductions: vec![],
             dependents: 0,
             minimum_wage: min,
+            period: None,
+            back_pays: vec![],
+            conversion: None,
+            presence: None,
+            overtime: vec![],
         }
     }
 
@@ -779,5 +1154,544 @@ mod minimum_wage_floor_tests {
         )
         .unwrap();
         assert_eq!(r.total_employee_contributions, dec!(25.00));
+    }
+}
+
+#[cfg(test)]
+mod back_pay_tests {
+    use super::*;
+    use crate::rules::{
+        BackPayRule, Bracket, Contribution, ContributionBase, PriorYearTreatment, RoundingMode,
+        RuleSet, TaxRule,
+    };
+    use rust_decimal_macros::dec;
+
+    fn rules(prior: PriorYearTreatment) -> RuleSet {
+        RuleSet {
+            fx: Default::default(),
+            proration: Default::default(),
+            overtime: Default::default(),
+            loans: Default::default(),
+            back_pay: BackPayRule {
+                fiscal_year_start_month: 1,
+                prior_fiscal_year: prior,
+            },
+            rounding_scale: 2,
+            rounding_mode: RoundingMode::HalfUp,
+            employee_contributions: vec![Contribution {
+                code: "C".into(),
+                label: "Cotisation test".into(),
+                rate: dec!(0.10),
+                base: ContributionBase::Gross,
+                ceiling: None,
+                floor_to_minimum_wage: false,
+            }],
+            employer_contributions: vec![],
+            tax_base_after_employee_contributions: true,
+            tax: Some(TaxRule {
+                code: "T".into(),
+                label: "Impôt test".into(),
+                brackets: vec![
+                    Bracket {
+                        upto: Some(dec!(1000)),
+                        rate: dec!(0),
+                    },
+                    Bracket {
+                        upto: None,
+                        rate: dec!(0.20),
+                    },
+                ],
+                family_reduction: None,
+                max_rate_of_base: None,
+                round_to_multiple: None,
+            }),
+        }
+    }
+
+    fn bp(from: (i32, u32), to: (i32, u32), amount: Decimal) -> BackPay {
+        BackPay {
+            id: "bp1".into(),
+            label: "Rappel test".into(),
+            amount,
+            origin_from: from,
+            origin_to: to,
+            paid_on: "2026-11-25".into(),
+        }
+    }
+
+    fn input(back: Vec<BackPay>) -> PayrollInput {
+        PayrollInput {
+            base_salary: dec!(1000),
+            allowances: vec![],
+            deductions: vec![],
+            dependents: 0,
+            minimum_wage: None,
+            period: Some((2026, 11)),
+            back_pays: back,
+            conversion: None,
+            presence: None,
+            overtime: vec![],
+        }
+    }
+
+    #[test]
+    fn current_year_back_pay_joins_the_payment_month_tax_base() {
+        let r = rules(PriorYearTreatment::Block);
+        let without = compute(&input(vec![]), &r).unwrap();
+        let with = compute(&input(vec![bp((2026, 8), (2026, 9), dec!(300))]), &r).unwrap();
+        assert_eq!(without.gross, dec!(1000.00));
+        assert_eq!(with.gross, dec!(1300.00));
+        // assiette = 1300 - 10 % = 1170 ; impôt = 20 % de 170 = 34
+        assert_eq!(with.tax_base, dec!(1170.00));
+        assert_eq!(with.tax, dec!(34.00));
+        let l = with.lines.iter().find(|l| l.code == "RAPPEL").unwrap();
+        assert_eq!(l.amount, dec!(300.00));
+        let n = l.note.as_deref().unwrap();
+        assert!(
+            n.contains("2026-08 à 2026-09") && n.contains("2026-11-25"),
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn prior_fiscal_year_is_blocked_until_the_rules_define_a_treatment() {
+        let i = input(vec![bp((2025, 3), (2025, 5), dec!(300))]);
+        let e = compute(&i, &rules(PriorYearTreatment::Block)).unwrap_err();
+        assert!(matches!(e, PayrollError::PriorYearNotConfigured(_)), "{e}");
+        // Même traitement que le courant, si le jeu de règles le décide.
+        let r = compute(&i, &rules(PriorYearTreatment::CurrentMonth)).unwrap();
+        assert_eq!(r.tax, dec!(34.00));
+    }
+
+    #[test]
+    fn separate_rate_keeps_the_back_pay_out_of_the_progressive_base() {
+        let i = input(vec![bp((2025, 3), (2025, 5), dec!(300))]);
+        let r = compute(
+            &i,
+            &rules(PriorYearTreatment::SeparateRate {
+                rate: dec!(0.10),
+                contributions_apply: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r.gross, dec!(1300.00));
+        // Cotisations sur 1300 = 130 ; assiette progressive = 1000 - 130 + ... = (1300-300-130) = 870 -> impôt 0
+        assert_eq!(r.tax_base, dec!(870.00));
+        let sep = r.lines.iter().find(|l| l.code == "TAX_RAPPEL_ANT").unwrap();
+        assert_eq!(sep.amount, dec!(30.00));
+        assert_eq!(r.tax, dec!(30.00));
+        assert_eq!(r.net, dec!(1300.00) - dec!(130.00) - dec!(30.00));
+        // Sans cotisation sur le rappel :
+        let r2 = compute(
+            &i,
+            &rules(PriorYearTreatment::SeparateRate {
+                rate: dec!(0.10),
+                contributions_apply: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r2.total_employee_contributions, dec!(100.00));
+    }
+
+    #[test]
+    fn invalid_back_pays_are_rejected() {
+        let r = rules(PriorYearTreatment::CurrentMonth);
+        for b in [
+            bp((2026, 8), (2026, 9), dec!(0)),
+            bp((2026, 9), (2026, 8), dec!(10)),
+            bp((2026, 12), (2026, 12), dec!(10)), // postérieure au paiement (2026-11)
+            bp((2025, 11), (2026, 2), dec!(10)),  // chevauche deux exercices
+        ] {
+            let e = compute(&input(vec![b]), &r).unwrap_err();
+            assert!(matches!(e, PayrollError::InvalidBackPay(..)), "{e}");
+        }
+        let mut i = input(vec![bp((2026, 8), (2026, 9), dec!(10))]);
+        i.period = None;
+        assert!(matches!(
+            compute(&i, &r),
+            Err(PayrollError::InvalidBackPay(..))
+        ));
+    }
+
+    #[test]
+    fn fiscal_year_can_start_in_another_month() {
+        let mut r = rules(PriorYearTreatment::Block);
+        r.back_pay.fiscal_year_start_month = 7; // exercice juillet-juin
+        // Paiement en novembre 2026 (exercice 2026) : un rappel de sept. 2026 est courant, de mars 2026 est antérieur.
+        assert!(compute(&input(vec![bp((2026, 9), (2026, 9), dec!(10))]), &r).is_ok());
+        assert!(matches!(
+            compute(&input(vec![bp((2026, 3), (2026, 3), dec!(10))]), &r),
+            Err(PayrollError::PriorYearNotConfigured(_))
+        ));
+    }
+
+    #[test]
+    fn no_back_pay_means_unchanged_results() {
+        let r = rules(PriorYearTreatment::Block);
+        let mut i = input(vec![]);
+        i.period = None;
+        let a = compute(&i, &r).unwrap();
+        assert_eq!(a.gross, dec!(1000.00));
+        assert!(a.lines.iter().all(|l| l.code != "RAPPEL"));
+    }
+
+    #[cfg(test)]
+    mod fx_tests {
+        use crate::engine::{PayrollError, convert_amount};
+        use crate::rules::{BackPayRule, RoundingMode, RuleSet};
+        use rust_decimal::Decimal;
+        use rust_decimal_macros::dec;
+
+        fn rules() -> RuleSet {
+            let mut fx = crate::rules::FxRule::default();
+            fx.rates.insert("USD".into(), dec!(2300));
+            RuleSet {
+                rounding_scale: 2,
+                rounding_mode: RoundingMode::HalfUp,
+                employee_contributions: vec![],
+                employer_contributions: vec![],
+                tax_base_after_employee_contributions: false,
+                tax: None,
+                back_pay: BackPayRule::default(),
+                fx,
+                proration: Default::default(),
+                overtime: Default::default(),
+                loans: Default::default(),
+            }
+        }
+
+        #[test]
+        fn converts_with_the_rule_set_rate() {
+            let (v, r) = convert_amount(dec!(2500), "USD", "CDF", &rules()).unwrap();
+            assert_eq!((v, r), (dec!(5750000), dec!(2300)));
+            let (v, _) = convert_amount(dec!(100.555), "usd", "CDF", &rules()).unwrap();
+            assert_eq!(v, dec!(231276.50));
+        }
+
+        #[test]
+        fn same_currency_is_untouched_and_missing_rate_is_refused() {
+            assert_eq!(
+                convert_amount(dec!(10), "CDF", "cdf", &rules()).unwrap(),
+                (dec!(10), Decimal::ONE)
+            );
+            let e = convert_amount(dec!(10), "EUR", "CDF", &rules()).unwrap_err();
+            assert!(matches!(e, PayrollError::MissingExchangeRate(_, _)), "{e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proration_tests {
+    use crate::engine::{Allowance, PayrollError, PayrollInput, compute};
+    use crate::rules::{
+        BackPayRule, Contribution, ContributionBase, ProrationMode, ProrationRule, RoundingMode,
+        RuleSet,
+    };
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    fn rules(mode: ProrationMode, allowances: bool) -> RuleSet {
+        RuleSet {
+            rounding_scale: 2,
+            rounding_mode: RoundingMode::HalfUp,
+            employee_contributions: vec![Contribution {
+                code: "C".into(),
+                label: "C".into(),
+                rate: dec!(0.05),
+                base: ContributionBase::Gross,
+                ceiling: None,
+                floor_to_minimum_wage: true,
+            }],
+            employer_contributions: vec![],
+            tax_base_after_employee_contributions: false,
+            tax: None,
+            back_pay: BackPayRule::default(),
+            fx: Default::default(),
+            proration: ProrationRule {
+                mode,
+                fixed_days: 30,
+                prorate_allowances: allowances,
+            },
+            overtime: Default::default(),
+            loans: Default::default(),
+        }
+    }
+
+    fn input(presence: Option<(u32, u32)>) -> PayrollInput {
+        PayrollInput {
+            base_salary: dec!(3100),
+            allowances: vec![Allowance {
+                code: "TR".into(),
+                label: "Transport".into(),
+                amount: dec!(310),
+            }],
+            deductions: vec![],
+            dependents: 0,
+            minimum_wage: Some(dec!(3100)),
+            period: None,
+            back_pays: vec![],
+            conversion: None,
+            presence,
+            overtime: vec![],
+        }
+    }
+
+    #[test]
+    fn calendar_days_prorates_base_allowances_and_minimum_wage_floor() {
+        let r = compute(
+            &input(Some((16, 31))),
+            &rules(ProrationMode::CalendarDays, true),
+        )
+        .unwrap();
+        assert_eq!(r.lines[0].amount, dec!(1600)); // 3100 × 16/31
+        assert!(r.lines[0].note.as_deref().unwrap().contains("16/31"));
+        assert_eq!(r.lines[1].amount, dec!(160)); // 310 × 16/31
+        assert_eq!(r.gross, dec!(1760));
+        // Le plancher SMIG est proratisé lui aussi : base = max(1760, 1600) = 1760, 5 % = 88.
+        assert_eq!(r.total_employee_contributions, dec!(88));
+    }
+
+    #[test]
+    fn fixed_days_divides_by_the_configured_number_and_caps_at_one() {
+        let r = compute(
+            &input(Some((15, 30))),
+            &rules(ProrationMode::FixedDays, true),
+        )
+        .unwrap();
+        assert_eq!(r.lines[0].amount, dec!(1550));
+        // 31 jours présents sur 31 : mois complet, pas de prorata.
+        let full = compute(
+            &input(Some((31, 31))),
+            &rules(ProrationMode::FixedDays, true),
+        )
+        .unwrap();
+        assert_eq!(full.lines[0].amount, dec!(3100));
+        // Présent plus de 30 jours dans un mois de 31 jours mais pas tout le mois : plafonné à 30/30.
+        let nearly = compute(
+            &input(Some((30, 31))),
+            &rules(ProrationMode::FixedDays, true),
+        )
+        .unwrap();
+        assert_eq!(nearly.lines[0].amount, dec!(3100));
+    }
+
+    #[test]
+    fn none_mode_and_allowance_switch_and_errors() {
+        let none = compute(&input(Some((10, 31))), &rules(ProrationMode::None, true)).unwrap();
+        assert_eq!(none.lines[0].amount, dec!(3100));
+        assert!(none.lines[0].note.is_none());
+        let fixed_allow = compute(
+            &input(Some((16, 31))),
+            &rules(ProrationMode::CalendarDays, false),
+        )
+        .unwrap();
+        assert_eq!(fixed_allow.lines[1].amount, dec!(310));
+        for bad in [(0, 31), (32, 31), (5, 0)] {
+            let e =
+                compute(&input(Some(bad)), &rules(ProrationMode::CalendarDays, true)).unwrap_err();
+            assert!(matches!(e, PayrollError::InvalidPresence(_, _)), "{bad:?}");
+        }
+        let mut r = rules(ProrationMode::FixedDays, true);
+        r.proration.fixed_days = 0;
+        assert!(matches!(
+            compute(&input(Some((5, 31))), &r),
+            Err(PayrollError::InvalidProration)
+        ));
+        let _ = Decimal::ZERO;
+    }
+}
+
+#[cfg(test)]
+mod overtime_tests {
+    use crate::engine::{OvertimeHours, PayrollError, PayrollInput, compute};
+    use crate::rules::{
+        BackPayRule, Contribution, ContributionBase, OvertimeRule, OvertimeTier, RoundingMode,
+        RuleSet, TaxRule,
+    };
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    fn tier(code: &str, m: Decimal) -> OvertimeTier {
+        OvertimeTier {
+            code: code.into(),
+            label: format!("HS {code}"),
+            multiplier: m,
+        }
+    }
+
+    fn rules(ot: OvertimeRule) -> RuleSet {
+        RuleSet {
+            rounding_scale: 2,
+            rounding_mode: RoundingMode::HalfUp,
+            employee_contributions: vec![Contribution {
+                code: "C".into(),
+                label: "C".into(),
+                rate: dec!(0.10),
+                base: ContributionBase::Gross,
+                ceiling: None,
+                floor_to_minimum_wage: false,
+            }],
+            employer_contributions: vec![],
+            tax_base_after_employee_contributions: false,
+            tax: Some(TaxRule {
+                code: "T".into(),
+                label: "T".into(),
+                brackets: vec![crate::rules::Bracket {
+                    upto: None,
+                    rate: dec!(0.20),
+                }],
+                family_reduction: None,
+                max_rate_of_base: None,
+                round_to_multiple: None,
+            }),
+            back_pay: BackPayRule::default(),
+            fx: Default::default(),
+            proration: Default::default(),
+            overtime: ot,
+            loans: Default::default(),
+        }
+    }
+
+    fn cfg() -> OvertimeRule {
+        OvertimeRule {
+            tiers: vec![tier("A", dec!(1.5)), tier("B", dec!(2))],
+            monthly_hours_divisor: Some(dec!(200)),
+            max_hours_per_month: Some(dec!(20)),
+            excluded_from_contributions: false,
+            excluded_from_tax: false,
+        }
+    }
+
+    fn input(hours: &[(&str, Decimal)]) -> PayrollInput {
+        PayrollInput {
+            base_salary: dec!(2000),
+            allowances: vec![],
+            deductions: vec![],
+            dependents: 0,
+            minimum_wage: None,
+            period: None,
+            back_pays: vec![],
+            conversion: None,
+            presence: None,
+            overtime: hours
+                .iter()
+                .enumerate()
+                .map(|(i, (t, h))| OvertimeHours {
+                    id: i.to_string(),
+                    tier: (*t).into(),
+                    hours: *h,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn hours_are_paid_at_the_configured_hourly_rate_and_multiplier() {
+        // Taux horaire 2000 / 200 = 10 ; palier A : 4 h × 10 × 1,5 = 60 ; palier B : 2 h × 10 × 2 = 40.
+        let r = compute(&input(&[("A", dec!(4)), ("B", dec!(2))]), &rules(cfg())).unwrap();
+        let by = |c: &str| r.lines.iter().find(|l| l.code == c).unwrap().amount;
+        assert_eq!((by("HS_A"), by("HS_B")), (dec!(60), dec!(40)));
+        assert_eq!(r.gross, dec!(2100));
+        assert_eq!(r.total_employee_contributions, dec!(210));
+        assert_eq!(r.tax_base, dec!(2100));
+    }
+
+    #[test]
+    fn exclusions_from_contributions_and_tax_are_configurable() {
+        let mut c = cfg();
+        c.excluded_from_contributions = true;
+        c.excluded_from_tax = true;
+        let r = compute(&input(&[("A", dec!(4))]), &rules(c)).unwrap();
+        assert_eq!(r.gross, dec!(2060));
+        assert_eq!(r.total_employee_contributions, dec!(200)); // 10 % de 2 000
+        assert_eq!(r.tax_base, dec!(2000));
+    }
+
+    #[test]
+    fn nothing_is_assumed_when_the_rule_set_has_no_configuration() {
+        // Aucun diviseur, aucun palier : refus explicite.
+        let e = compute(&input(&[("A", dec!(1))]), &rules(OvertimeRule::default())).unwrap_err();
+        assert!(matches!(e, PayrollError::InvalidOvertime(_)), "{e}");
+        // Sans heures saisies, une configuration vide ne gêne pas.
+        assert!(compute(&input(&[]), &rules(OvertimeRule::default())).is_ok());
+        // Palier inconnu, heures non positives, plafond dépassé.
+        for hours in [
+            vec![("Z", dec!(1))],
+            vec![("A", dec!(0))],
+            vec![("A", dec!(12)), ("B", dec!(9))],
+        ] {
+            let e = compute(&input(&hours), &rules(cfg())).unwrap_err();
+            assert!(matches!(e, PayrollError::InvalidOvertime(_)), "{hours:?}");
+        }
+        let _ = Decimal::ZERO;
+    }
+
+    #[test]
+    fn hourly_rate_uses_the_full_monthly_salary_not_the_prorated_one() {
+        let mut rs = rules(cfg());
+        rs.proration.mode = crate::rules::ProrationMode::CalendarDays;
+        let mut i = input(&[("A", dec!(4))]);
+        i.presence = Some((16, 31));
+        let r = compute(&i, &rs).unwrap();
+        assert_eq!(
+            r.lines.iter().find(|l| l.code == "HS_A").unwrap().amount,
+            dec!(60)
+        );
+    }
+}
+
+#[cfg(test)]
+mod loan_tests {
+    use super::*;
+    use crate::rules::{LoanRule, RoundingMode, RuleSet};
+    use rust_decimal_macros::dec;
+
+    fn rules(cap: Option<Decimal>) -> RuleSet {
+        RuleSet {
+            rounding_scale: 2,
+            rounding_mode: RoundingMode::HalfUp,
+            employee_contributions: vec![],
+            employer_contributions: vec![],
+            tax_base_after_employee_contributions: false,
+            tax: None,
+            back_pay: Default::default(),
+            fx: Default::default(),
+            proration: Default::default(),
+            overtime: Default::default(),
+            loans: LoanRule {
+                max_share_of_net: cap,
+            },
+        }
+    }
+    fn input(amount: Decimal) -> PayrollInput {
+        PayrollInput {
+            base_salary: dec!(1000),
+            allowances: vec![],
+            deductions: vec![Deduction {
+                code: "LOAN_X".into(),
+                label: "Prêt".into(),
+                amount,
+            }],
+            dependents: 0,
+            minimum_wage: None,
+            period: Some((2026, 5)),
+            back_pays: vec![],
+            conversion: None,
+            presence: None,
+            overtime: vec![],
+        }
+    }
+
+    #[test]
+    fn loan_cap_is_only_applied_when_configured() {
+        // Sans limite paramétrée : aucune limite supposée.
+        assert_eq!(
+            compute(&input(dec!(900)), &rules(None)).unwrap().net,
+            dec!(100.00)
+        );
+        // Limite 30 % de 1 000 = 300.
+        assert!(compute(&input(dec!(300)), &rules(Some(dec!(0.3)))).is_ok());
+        let e = compute(&input(dec!(300.01)), &rules(Some(dec!(0.3)))).unwrap_err();
+        assert!(matches!(e, PayrollError::LoanCapExceeded(..)), "{e}");
     }
 }

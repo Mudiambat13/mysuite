@@ -1,119 +1,139 @@
-# MySuite — Suite RH multi-société
+# MySuite
 
-Plateforme RH modulaire : backend **Rust** (Axum, SQLx, PostgreSQL) et frontend **React + TypeScript**.
-Ce dépôt livre la **Phase 0 (fondations)** et un socle vertical fonctionnel des phases 1 à 4. Voir [`CHANGELOG.md`](CHANGELOG.md) et la section *Limites connues*.
+Application web de gestion des ressources humaines pour plusieurs sociétés sur une même instance : dossiers du personnel, contrats, congés, pointage, paie, notes de frais, recrutement et formation. Le backend est écrit en Rust (Axum, SQLx, PostgreSQL), le frontend en React et TypeScript.
 
-## Aperçu
+![Tableau de bord](docs/screenshots/02-tableau-de-bord.png)
 
-Captures réelles de l'application avec les **données de démonstration fictives** (société « Société Démo », valeurs de paie inventées). Elles se régénèrent avec `tools/capture-screenshots.cjs`.
+## Objectif
 
-| | |
+Le projet vise les sociétés qui calculent leur paie localement, avec des règles légales qui varient d'un pays à l'autre et changent dans le temps. MySuite ne contient donc aucun taux ni barème légal. Les règles sont saisies par la société, datées, versionnées, sourcées, puis approuvées par une seconde personne. Tant qu'un jeu de règles n'est pas approuvé, la paie reste en simulation : elle ne peut être ni validée ni clôturée, et les employés ne voient pas leurs bulletins.
+
+Un modèle de règles pour la RDC (IRPP, CNSS, personnes à charge) est fourni en brouillon avec ses sources. Il vient de sources secondaires et doit être confirmé par un expert avant toute paie réelle. Voir [Pack paie RDC](docs/guide/paie-rdc.md).
+
+## Fonctionnalités
+
+- **Multi-société** : l'identifiant de société vient toujours de la session, jamais de la requête. Les clés étrangères sont composites `(id, tenant_id)`. Un utilisateur peut appartenir à plusieurs sociétés.
+- **Authentification** : sessions côté serveur (jeton opaque, empreinte SHA-256 en base), mots de passe Argon2id, verrouillage après 5 échecs, MFA TOTP avec codes de secours, MFA obligatoire par société, réinitialisation par lien à usage unique (envoi par courriel si SMTP configuré).
+- **Autorisations** : 6 rôles et une matrice de permissions vérifiée dans chaque handler.
+- **Organisation et employés** : sites, départements, postes ; fiches, historique salarial, indemnités et retenues récurrentes, pièces jointes (en base ou S3/MinIO), coordonnées de paiement.
+- **Contrats** : contrats, avenants, résiliation, alertes d'échéance et de période d'essai, génération PDF depuis des modèles de la société.
+- **Congés** : types paramétrables, soldes, demandes, approbation par le responsable direct.
+- **Pointage** : entrée/sortie, corrections motivées, badgeuses (API HTTP et import CSV).
+- **Paie** : moteur de calcul pur en `Decimal`, jeux de règles versionnés, simulation, validation, clôture, bulletins à l'écran et en PDF, grille SMIG, prorata, conversion de devise, rappels de salaire, heures supplémentaires, avances et prêts, export des ordres de paiement.
+- **Notes de frais, recrutement, formation** : voir les guides correspondants.
+- **Notifications** dans l'application, et par courriel pour les utilisateurs qui l'activent.
+- **Audit** : journal en ajout seul, alimenté dans la même transaction que la modification.
+- **Exploitation** : métriques Prometheus sur `/metrics`, sondes `/health` et `/health/ready`, commandes de maintenance (rotation de la clé MFA, migration des pièces vers S3).
+
+La liste de ce qui n'existe pas encore est dans [`ROADMAP.md`](ROADMAP.md).
+
+## Technologies
+
+| Couche | Technologies |
 |---|---|
-| **Connexion** ![Connexion](docs/screenshots/01-connexion.png) | **Tableau de bord RH** — KPI et répartition de l'effectif ![Tableau de bord](docs/screenshots/02-tableau-de-bord.png) |
-| **Employés** — recherche, filtres, pagination, export CSV ![Employés](docs/screenshots/03-employes.png) | **Fiche employé** — rémunération (accès restreint, consultation tracée) ![Rémunération](docs/screenshots/04-fiche-employe-remuneration.png) |
-| **Contrats** — échéances, essais, avenants ![Contrats](docs/screenshots/05-contrats.png) | **Journal d'audit** — ajout seul ![Audit](docs/screenshots/10-audit.png) |
-| **Congés (manager)** — approbation des demandes de l'équipe ![Congés manager](docs/screenshots/06-conges-manager.png) | **Congés (employé)** — soldes et demande ![Congés employé](docs/screenshots/07-conges-employe.png) |
-| **Paie** — périodes, exécutions, jeux de règles versionnés ![Paie](docs/screenshots/08-paie.png) | **Mode sombre** ![Mode sombre](docs/screenshots/11-mode-sombre.png) |
-| **Rapports** — mouvements ![Rapports](docs/screenshots/12-rapports-mouvements.png) | **Rapports** — absences ![Absences](docs/screenshots/13-rapports-absences.png) |
-| **Graphique interactif** — anneau, survol, dimension ![Anneau](docs/screenshots/18-graphique-anneau.png) | **Rapports interactifs** — infobulle, sélection, légende ![Interactif](docs/screenshots/20-rapports-interactif.png) |
-| **Mode sombre** — rapports ![Rapports sombre](docs/screenshots/21-rapports-sombre.png) | **Mode sombre** — tableau de bord ![Dashboard sombre](docs/screenshots/22-tableau-de-bord-sombre.png) |
-| **Pointage** — employé en poste ![Pointage](docs/screenshots/23-pointage-en-poste.png) | **Pointage** — présences, retards, détail ![Présences](docs/screenshots/24-pointage-equipe.png) |
-| **Pointage** — correction RH motivée ![Correction](docs/screenshots/25-pointage-correction.png) | **Pointage** — mobile ![Mobile](docs/screenshots/26-pointage-mobile.png) |
-| **Badgeuse** — clé d'appareil affichée une seule fois ![Clé](docs/screenshots/27-badgeuse-cle.png) | **Badgeuse** — import CSV avec simulation ![Import](docs/screenshots/28-badgeuse-import-simulation.png) |
-| **Sécurité** — activation du MFA (QR code) ![MFA](docs/screenshots/30-securite-activation.png) | **Connexion** — second facteur ![Connexion MFA](docs/screenshots/32-connexion-mfa.png) |
-| **Utilisateurs** — lien de réinitialisation à usage unique ![Lien](docs/screenshots/33-lien-reinitialisation.png) | **Sécurité** — codes de secours affichés une fois ![Codes](docs/screenshots/31-securite-codes-secours.png) |
-| **Mobile** — tableau de bord ![Mobile](docs/screenshots/14-mobile-tableau-de-bord.png) | **Mobile** — menu ![Menu](docs/screenshots/15-mobile-menu.png) |
+| Backend | Rust (édition 2024), Axum 0.8, SQLx 0.8 (requêtes vérifiées à l'exécution), Argon2, lettre (SMTP), rusty-s3 |
+| Base de données | PostgreSQL 16, migrations SQL dans `backend/migrations/` |
+| Frontend | React 19, TypeScript, Vite 6, Tailwind CSS 4, TanStack Query, React Hook Form et Zod, Recharts, i18next |
+| Déploiement | Docker Compose (PostgreSQL, API, Caddy pour le frontend et le proxy) |
 
-**Paie : calcul explicable et bulletin** (paie en *simulation*, car le jeu de règles de démonstration n'est pas approuvable) :
+## Architecture
 
-![Détail de paie et bulletin](docs/screenshots/09-paie-detail-calcul.png)
+Le backend est un workspace Cargo de trois crates :
 
-## Ce qui fonctionne aujourd'hui
-
-| Domaine | Livré |
+| Crate | Rôle |
 |---|---|
-| Multi-société | Isolation par `tenant_id` côté serveur, clés étrangères composites, sociétés créées par un admin plateforme, bascule de société |
-| Authentification | Sessions serveur (jeton opaque, hash SHA-256 en base), cookie `HttpOnly`/`SameSite=Strict`, Argon2id, verrouillage après 5 échecs, MFA TOTP + codes de secours, réinitialisation de mot de passe par lien administrateur, révocation d'appareils, protection CSRF par en-tête |
-| RBAC | 6 rôles, permissions vérifiées dans chaque handler |
-| Organisation | Sites, départements, postes |
-| Employés | Fiche, recherche/filtres/pagination, export CSV (anti-injection de formules), historique salarial, indemnités/retenues récurrentes |
-| Congés | Types paramétrables, soldes, demandes, contrôle des chevauchements et du solde, approbation par le manager direct, annulation |
-| Paie | Moteur pur en `Decimal`, règles versionnées, simulation / validation / clôture, lignes figées en base, bulletins avec détail de calcul |
-| Contrats | Contrats, avenants, résiliation, alertes d'échéance et de période d'essai |
-| Bulletins | Consultation à l'écran et **PDF** (texte, A4) avec contrôle d'accès et audit |
-| Audit | Journal en ajout seul (triggers SQL) |
-| UI | Navigation latérale, thème clair/sombre, tableaux, états vide/chargement/erreur, français (i18n prêt) |
+| `crates/shared` | Rôles, permissions, pagination. Aucune entrée/sortie. |
+| `crates/payroll` | Moteur de paie pur : `compute(entrées, règles)` renvoie un résultat détaillé, sans accès à la base. |
+| `crates/app` | API HTTP (Axum) et accès PostgreSQL, un module par domaine. |
 
-## Documentation
+En production, le navigateur parle à Caddy, qui sert les fichiers statiques et relaie `/api` vers l'API. Frontend et API partagent la même origine, ce qui permet le cookie `SameSite=Strict`. Détails : [architecture](docs/architecture/overview.md).
 
-Site complet (MkDocs Material) dans [`docs/`](docs/index.md), publié sur GitHub Pages par [`docs.yml`](.github/workflows/docs.yml) : guides utilisateur, règles métier, API, sécurité, exploitation, développement. Voir [Publier la documentation](docs/developpement/documentation.md).
+## Prérequis
 
-## Pack paie RDC
+- Docker et Docker Compose pour l'installation par conteneurs.
+- Pour le développement sans Docker : Rust stable (voir `backend/rust-toolchain.toml`), Node 22.12 ou plus (`frontend/.nvmrc`), PostgreSQL 16.
 
-Un **modèle de règles RDC en brouillon** (IRPP ex-IPR, CNSS, personnes à charge) est fourni avec ses sources et ses points ouverts. Il provient de **sources secondaires** et doit être **confirmé par un expert** avant toute paie réelle : voir [Pack paie RDC](docs/guide/paie-rdc.md). Une **grille SMIG** importable (classe par employé, rapport de conformité non bloquant, plancher de la base CNSS) complète le pack : voir [Grille SMIG](docs/guide/smig.md).
-
-## Démarrage rapide (Docker)
+## Installation avec Docker
 
 ```bash
-cp .env.example .env            # puis changer les mots de passe
-sed -i "s/^MFA_ENCRYPTION_KEY=.*/MFA_ENCRYPTION_KEY=$(openssl rand -hex 32)/" .env   # active le MFA (à sauvegarder !)
+cp .env.example .env
+# Éditer .env : changer les mots de passe. Générer la clé de chiffrement du MFA :
+sed -i "s/^MFA_ENCRYPTION_KEY=.*/MFA_ENCRYPTION_KEY=$(openssl rand -hex 32)/" .env
 docker compose up --build -d
-# Créer l'administrateur plateforme (mot de passe lu depuis MYSUITE_ADMIN_PASSWORD) :
+
+# Administrateur de plateforme (mot de passe lu dans MYSUITE_ADMIN_PASSWORD)
 docker compose exec api mysuite create-admin admin@exemple.test "Admin Plateforme"
-# Facultatif — données de démonstration FICTIVES :
+
+# Facultatif, jamais en production : société de démonstration fictive
 docker compose exec api mysuite seed-demo
 ```
 
-Ouvrir <http://localhost:8081>. En local HTTP, laisser `COOKIE_SECURE=false` ; **en production, `true` + HTTPS**.
+L'interface répond sur <http://localhost:8081> (`HTTP_PORT`). Les migrations s'appliquent au démarrage. Pour un déploiement réel, voir [Déploiement](docs/operations/deployment.md) ; pour un essai sur un serveur Fedora à la maison, [Hébergement Fedora](docs/operations/fedora-maison.md).
 
-Comptes de démo (mot de passe `Demo-Passw0rd-2026`, **à ne jamais utiliser en production**) :
-`rh@demo.test`, `paie1@demo.test`, `paie2@demo.test`, `manager@demo.test`, `employe@demo.test`, `audit@demo.test`.
+Avec `seed-demo`, les comptes `rh@demo.test`, `paie1@demo.test`, `paie2@demo.test`, `manager@demo.test`, `employe@demo.test` et `audit@demo.test` existent avec le mot de passe `Demo-Passw0rd-2026`.
+
+## Configuration
+
+Tout passe par des variables d'environnement, regroupées dans `.env.example`. Les plus importantes :
+
+| Variable | Rôle |
+|---|---|
+| `DATABASE_URL` | Connexion PostgreSQL (obligatoire) |
+| `COOKIE_SECURE` | `true` dès que l'accès se fait en HTTPS, donc en production |
+| `MFA_ENCRYPTION_KEY` | Clé de 32 octets en hexadécimal. Sans elle, le MFA est indisponible ; la perdre invalide les secrets MFA existants |
+| `SMTP_*`, `APP_BASE_URL` | Envoi de courriels (facultatif) |
+| `STORAGE_BACKEND`, `S3_*` | Stockage des pièces : `db` (défaut) ou `s3` |
+| `METRICS_TOKEN` | Jeton exigé sur `/metrics` (facultatif) |
+
+Liste complète : [Configuration](docs/demarrage/configuration.md).
 
 ## Développement sans Docker
 
-Prérequis : Rust stable, Node 22, PostgreSQL 16.
-
 ```bash
-# Base
 createdb mysuite
-export MFA_ENCRYPTION_KEY=$(openssl rand -hex 32)  # sans elle, le MFA est indisponible
-export DATABASE_URL=postgres://mysuite:mysuite@localhost:5432/mysuite COOKIE_SECURE=false BIND_ADDR=127.0.0.1:8080
+export DATABASE_URL=postgres://mysuite:mysuite@localhost:5432/mysuite
+export COOKIE_SECURE=false BIND_ADDR=127.0.0.1:8080
+export MFA_ENCRYPTION_KEY=$(openssl rand -hex 32)
 
-# API
 cd backend
-cargo run -p mysuite-app -- seed-demo        # données fictives (optionnel)
-cargo run -p mysuite-app                     # http://127.0.0.1:8080
+cargo run -- seed-demo      # facultatif
+cargo run                   # API sur http://127.0.0.1:8080
 
-# Frontend (autre terminal) — proxifie /api vers :8080
-cd frontend && npm install && npm run dev    # http://127.0.0.1:5173
+cd ../frontend              # dans un autre terminal
+npm ci && npm run dev       # http://127.0.0.1:5173, /api proxifié vers :8080
 ```
 
-## Qualité
+## Tests
 
 ```bash
-cd backend  && cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --workspace
-cd frontend && npm run lint && npm run typecheck && npm test && npm run build
+cd backend
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --workspace
+
+cd ../frontend
+npm run lint && npm run typecheck && npm test && npm run build
 ```
 
-Les tests d'intégration backend utilisent `sqlx::test` : une base PostgreSQL éphémère par test (`DATABASE_URL` requis, rôle autorisé à créer des bases).
-
-## Paie : avertissement important
-
-MySuite **ne fournit aucun taux ni barème légal** (CNSS, IPR ou autre). Les jeux de règles sont saisis, datés et versionnés ; tant qu'un jeu n'est pas **approuvé** (source officielle, date de vérification, second utilisateur), toute paie reste en **simulation** : elle ne peut être ni validée, ni clôturée, et les bulletins ne sont pas visibles des employés. Le jeu de démonstration est explicitement fictif et non approuvable. Faire valider les paramètres par un expert comptable/fiscal local.
+Les tests d'intégration du backend utilisent `sqlx::test`, qui crée une base PostgreSQL éphémère par test : `DATABASE_URL` doit être défini et le rôle doit pouvoir créer des bases. Un test de stockage S3 ne s'exécute que si `S3_TEST_ENDPOINT` et les variables associées sont définies ; la CI le lance contre un faux S3 (moto). Voir [Tests et qualité](docs/developpement/tests.md).
 
 ## Documentation
 
-- [`docs/architecture/overview.md`](docs/architecture/overview.md) et [`decisions/`](docs/architecture/decisions/)
-- [`docs/security/security-model.md`](docs/security/security-model.md)
-- [`docs/business-rules/payroll.md`](docs/business-rules/payroll.md), [`leave.md`](docs/business-rules/leave.md)
-- [`docs/api/openapi.md`](docs/api/openapi.md)
-- [`docs/operations/deployment.md`](docs/operations/deployment.md), [`backup-restore.md`](docs/operations/backup-restore.md)
-- [`CONTRIBUTING.md`](CONTRIBUTING.md), [`ROADMAP.md`](ROADMAP.md)
+Le site MkDocs se trouve dans [`docs/`](docs/index.md) : guides utilisateur, règles métier, référence de l'API, sécurité, exploitation, développement. Il se prévisualise avec `mkdocs serve` ([détails](docs/developpement/documentation.md)).
 
 ## Limites connues
 
-- Interface mobile : menu en tiroir et absence de débordement vérifiés sur le tableau de bord, les employés et les rapports ; les autres écrans (tableaux larges, formulaires de paie) défilent horizontalement mais n'ont pas été retouchés un par un.
-- Pointage : heure serveur, un pointage ouvert au plus par employé, corrections RH motivées et auditées ; les « heures au-delà de la durée standard » sont **indicatives** et n'alimentent pas la paie ; pas de planning de postes, de pauses ni de jours fériés ; une journée est rattachée à la date locale de l'entrée (un poste de nuit est compté le jour de son début).
-- Rapports : masse salariale ventilée par département *actuel* ; exports CSV uniquement (pas de XLSX).
+- Les « heures au-delà de la durée standard » du pointage sont indicatives et n'alimentent pas la paie. Il n'y a pas de planning de postes, de pause ni de jour férié par site.
+- Les rapports sont exportés en CSV uniquement. La masse salariale est ventilée par département actuel.
+- Seules l'API HTTP générique et l'import CSV sont fournis pour les badgeuses ; les protocoles propriétaires ne sont pas gérés.
+- Les écrans larges (tableaux de paie) défilent horizontalement sur mobile.
+- La limitation de débit de l'authentification est en mémoire et par instance, et suppose que le proxy transmette `X-Forwarded-For`.
+- Pas de spécification OpenAPI générée : la référence de l'API est rédigée à la main.
 
-Voir [`ROADMAP.md`](ROADMAP.md) : MFA obligatoire par politique, WebAuthn, réinitialisation de mot de passe par courriel (aucun SMTP), stockage de documents (fichiers de contrat, pièces jointes), modèles de contrats et génération du PDF de contrat, feuilles de temps, protocoles propriétaires de badgeuses (ZKTeco, etc. — seule l'API HTTP générique et l'import CSV sont livrés), workflows configurables, notifications, prêts, notes de frais, recrutement, performance, OpenAPI généré, tests E2E Playwright versionnés et audit de dépendances exécuté en CI ne sont **pas** encore livrés.
+## Contribuer
+
+Voir [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Licence
+
+Le `Cargo.toml` du backend déclare `license = "Proprietary"`. Le dépôt ne contient pas de fichier `LICENSE`.

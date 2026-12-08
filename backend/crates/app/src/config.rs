@@ -17,6 +17,12 @@ pub struct Config {
     pub mfa_key: Option<[u8; 32]>,
     /// Envoi de courriels ; `None` = désactivé.
     pub smtp: Option<crate::mail::SmtpConfig>,
+    /// Requêtes d'authentification par minute et par adresse IP (0 = pas de limite).
+    pub auth_rate_limit: u32,
+    /// Jeton facultatif exigé sur `/metrics` (en plus de l'isolation réseau).
+    pub metrics_token: Option<String>,
+    /// Stockage objet des pièces ; `None` = en base de données.
+    pub s3: Option<crate::blob::S3Config>,
 }
 
 fn flag(name: &str, default: bool) -> bool {
@@ -37,6 +43,11 @@ fn parse_key(v: Option<&str>) -> Result<Option<[u8; 32]>> {
 }
 
 impl Config {
+    /// Analyse une clé de 32 octets en hexadécimal (rotation de clé).
+    pub fn parse_key_value(v: Option<&str>) -> Result<Option<[u8; 32]>> {
+        parse_key(v)
+    }
+
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             database_url: env::var("DATABASE_URL").context("DATABASE_URL manquante")?,
@@ -51,6 +62,12 @@ impl Config {
             payroll_four_eyes: flag("PAYROLL_FOUR_EYES", true),
             mfa_key: parse_key(env::var("MFA_ENCRYPTION_KEY").ok().as_deref())?,
             smtp: crate::mail::SmtpConfig::from_env()?,
+            auth_rate_limit: env::var("AUTH_RATE_LIMIT_PER_MINUTE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20),
+            s3: crate::blob::S3Config::from_env()?,
+            metrics_token: env::var("METRICS_TOKEN").ok().filter(|s| !s.is_empty()),
         })
     }
 
@@ -66,6 +83,9 @@ impl Config {
             payroll_four_eyes: true,
             mfa_key: Some([7u8; 32]),
             smtp: None,
+            auth_rate_limit: 0,
+            s3: None,
+            metrics_token: None,
         }
     }
 }

@@ -3,9 +3,13 @@ import { useLocation } from 'react-router-dom'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
+import NotificationBell from '../features/notifications/NotificationBell'
 import {
   Building2,
   CalendarDays,
+  Receipt,
+  UserPlus,
+  GraduationCap,
   ClipboardList,
   FileSignature,
   FileText,
@@ -34,7 +38,7 @@ interface NavItem {
 }
 
 export default function Layout() {
-  const { me, can, refresh } = useAuth()
+  const { me, can } = useAuth()
   const { t } = useTranslation()
   const nav = useNavigate()
   const qc = useQueryClient()
@@ -51,10 +55,13 @@ export default function Layout() {
 
   const logout = useMutation({
     mutationFn: () => api.post('/auth/logout'),
-    onSuccess: async () => {
-      qc.clear()
-      await refresh()
-      nav('/login')
+    // Succès ou échec réseau : on repart toujours d'un état propre sur la page de connexion.
+    onSettled: () => {
+      // La session est finie : on vide le cache des données (sans quoi l'utilisateur suivant verrait
+      // celles de la session précédente) et on marque « non connecté » sans attendre le serveur.
+      qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'me' })
+      qc.setQueryData(['me'], null)
+      nav('/', { replace: true })
     },
   })
   const switchTenant = useMutation({
@@ -73,6 +80,19 @@ export default function Layout() {
     { to: '/contracts', labelKey: 'nav.contracts', icon: FileSignature, show: can('contracts_read') },
     { to: '/organization', labelKey: 'nav.organization', icon: Building2, show: can('org_read') },
     { to: '/leave', labelKey: 'nav.leave', icon: CalendarDays, show: can('leave_request_own') },
+    { to: '/recruitment', labelKey: 'nav.recruitment', icon: UserPlus, show: can('recruitment_read') },
+    {
+      to: '/expenses',
+      labelKey: 'nav.expenses',
+      icon: Receipt,
+      show: can('expense_own') || can('expense_read_all'),
+    },
+    {
+      to: '/training',
+      labelKey: 'nav.training',
+      icon: GraduationCap,
+      show: can('training_own') || can('training_read_all'),
+    },
     { to: '/payroll', labelKey: 'nav.payroll', icon: Wallet, show: can('payroll_read') },
     {
       to: '/payslips',
@@ -189,6 +209,7 @@ export default function Layout() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <NotificationBell tenantId={me.active_tenant_id} />
             <ThemeSwitch />
             <span className="hidden text-sm text-slate-600 sm:inline dark:text-slate-300">
               {me.user.full_name}

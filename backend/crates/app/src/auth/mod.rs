@@ -3,6 +3,7 @@
 pub mod http;
 pub mod mfa;
 pub mod password;
+pub mod ratelimit;
 pub mod reset;
 
 use crate::{error::AppError, state::AppState};

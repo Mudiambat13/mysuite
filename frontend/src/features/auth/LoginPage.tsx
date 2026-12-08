@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation } from '@tanstack/react-query'
 import ThemeSwitch from '../../components/ThemeSwitch'
-import { Navigate, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { api, ApiError } from '../../lib/api'
 import { useAuth } from '../../app/auth'
 import { Button, ErrorBox, Field, Input } from '../../components/ui'
@@ -50,6 +50,11 @@ export default function LoginPage() {
   return (
     <div className="flex min-h-screen items-center justify-center p-4">
       <div className="w-full max-w-sm">
+        <div className="mb-4">
+          <Link to="/" className="text-sm text-slate-500 hover:underline">
+            ← Retour à la présentation
+          </Link>
+        </div>
         <div className="mb-8 text-center">
           <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-brand-600 text-xl font-bold text-white">
             M

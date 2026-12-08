@@ -1,3 +1,11 @@
+/** Session expirée ou révoquée : retour à la page de connexion (sauf pendant l'ouverture de session). */
+function sessionLost(status: number, path: string) {
+  if (status !== 401 || path.startsWith('/auth/')) return
+  if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+    window.location.replace('/login')
+  }
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -41,6 +49,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   const text = await res.text()
   const data: unknown = text ? JSON.parse(text) : undefined
   if (!res.ok) {
+    sessionLost(res.status, path)
     const e = (data ?? {}) as { code?: string; message?: string; correlation_id?: string }
     throw new ApiError(res.status, e.code ?? 'error', e.message ?? `Erreur ${res.status}`, e.correlation_id)
   }

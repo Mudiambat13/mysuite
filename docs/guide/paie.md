@@ -31,4 +31,16 @@ Un bulletin PDF est généré sans dépendance externe, avec les mêmes contrôl
 
 ## Ce qui n'est pas géré
 
-Heures supplémentaires, prorata d'entrée/sortie en cours de mois, multi-devise, régularisations, avances et prêts. Voir [règles de paie](../business-rules/payroll.md) et [feuille de route](../roadmap.md).
+Conversion des primes et retenues en devise, intérêts sur prêts. Voir [règles de paie](../business-rules/payroll.md) et [feuille de route](../roadmap.md).
+
+## Ordres de paiement
+
+Une paie **validée ou clôturée** (jamais une simulation) affiche la carte *Ordres de paiement* (permission `payroll_manage`).
+
+![Ordres de paiement](../screenshots/46-ordres-de-paiement.png)
+
+- **Coordonnées** : fiche employé → *Rémunération* → *Coordonnées de paiement* (`compensation_manage`). Mode : virement bancaire, mobile money ou espèces ; banque ou opérateur, compte ou numéro, titulaire facultatif ; **datées** (la ligne en vigueur à la fin de la période est utilisée). Le compte n'est jamais affiché en clair (quatre derniers caractères seulement) et n'apparaît pas dans l'audit.
+- **Export CSV** : un ordre par employé dont le net est positif, avec référence `PAIE-AAAA-MM-matricule`. Les employés **sans coordonnées sont exclus du CSV** et listés dans l'écran. Le « + » initial d'un numéro est retiré dans le CSV (Excel le lirait comme une formule) ; ouvrez le fichier en important la colonne Compte en texte pour conserver les zéros initiaux.
+- **Format** : CSV générique par défaut, ou **modèle d'export** personnalisé par banque ou opérateur (voir [Modèles de paiement](modeles-paiement.md)). Aucun format bancaire propriétaire n'est imposé.
+- **Rappels de salaire** : voir [Rappels de salaire](rappels-de-salaire.md).
+- **Audit** : `employee.payment_details`, `payroll.payments_export` (nombre d'ordres et total).

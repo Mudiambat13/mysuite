@@ -284,6 +284,7 @@ async fn create_request(
     .bind(t.tenant_id)
     .fetch_one(&s.db)
     .await?;
+    crate::notify::leave_submitted(&s, t.tenant_id, auth.user_id, id).await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -449,6 +450,7 @@ async fn decide(
     .bind(t.tenant_id)
     .fetch_one(&s.db)
     .await?;
+    crate::notify::leave_decided(&s, t.tenant_id, auth.user_id, id, b.approve).await;
     Ok(Json(row))
 }
 

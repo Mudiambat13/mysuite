@@ -1,0 +1,5 @@
+# Avis ignorés après vérification (voir docs/security/audit-2026-11.md) : ces crates figurent dans
+# Cargo.lock via les pilotes MySQL/SQLite optionnels de SQLx mais ne sont pas compilées
+# (`cargo deny` et `cargo tree -i` ne les trouvent pas dans le graphe de dépendances).
+[advisories]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0459"]

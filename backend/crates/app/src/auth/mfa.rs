@@ -105,10 +105,11 @@ fn cipher(state: &AppState) -> AppResult<Aes256Gcm> {
     Ok(Aes256Gcm::new_from_slice(&key).expect("clé de 32 octets"))
 }
 
-fn encrypt(state: &AppState, user_id: Uuid, secret: &[u8]) -> AppResult<Vec<u8>> {
+fn seal(key: &[u8; 32], user_id: Uuid, secret: &[u8]) -> AppResult<Vec<u8>> {
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let ct = cipher(state)?
+    let ct = Aes256Gcm::new_from_slice(key)
+        .expect("clé de 32 octets")
         .encrypt(
             Nonce::from_slice(&nonce),
             Payload {
@@ -120,12 +121,13 @@ fn encrypt(state: &AppState, user_id: Uuid, secret: &[u8]) -> AppResult<Vec<u8>>
     Ok([nonce.to_vec(), ct].concat())
 }
 
-fn decrypt(state: &AppState, user_id: Uuid, blob: &[u8]) -> AppResult<Vec<u8>> {
+fn open(key: &[u8; 32], user_id: Uuid, blob: &[u8]) -> AppResult<Vec<u8>> {
     if blob.len() < 13 {
         return Err(AppError::Internal(anyhow::anyhow!("secret MFA corrompu")));
     }
     let (nonce, ct) = blob.split_at(12);
-    cipher(state)?
+    Aes256Gcm::new_from_slice(key)
+        .expect("clé de 32 octets")
         .decrypt(
             Nonce::from_slice(nonce),
             Payload {
@@ -134,6 +136,56 @@ fn decrypt(state: &AppState, user_id: Uuid, blob: &[u8]) -> AppResult<Vec<u8>> {
             },
         )
         .map_err(|_| AppError::Internal(anyhow::anyhow!("déchiffrement MFA impossible")))
+}
+
+fn encrypt(state: &AppState, user_id: Uuid, secret: &[u8]) -> AppResult<Vec<u8>> {
+    cipher(state)?;
+    seal(&state.config.mfa_key.expect("vérifié"), user_id, secret)
+}
+
+fn decrypt(state: &AppState, user_id: Uuid, blob: &[u8]) -> AppResult<Vec<u8>> {
+    cipher(state)?;
+    open(&state.config.mfa_key.expect("vérifié"), user_id, blob)
+}
+
+/// Rotation de la clé `MFA_ENCRYPTION_KEY` : rechiffre tous les secrets MFA avec la nouvelle clé, en une seule
+/// transaction (tout ou rien) et table verrouillée en écriture. Chaque secret est déchiffré avec l'ancienne clé
+/// (échec = abandon sans rien modifier), rechiffré, puis relu avec la nouvelle clé avant validation.
+/// Retourne le nombre de secrets rechiffrés.
+pub async fn rotate_key(
+    pool: &sqlx::PgPool,
+    old: &[u8; 32],
+    new: &[u8; 32],
+) -> anyhow::Result<usize> {
+    anyhow::ensure!(old != new, "la nouvelle clé est identique à l'ancienne");
+    let mut tx = pool.begin().await?;
+    sqlx::query("LOCK TABLE user_mfa IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as("SELECT user_id, secret_enc FROM user_mfa")
+        .fetch_all(&mut *tx)
+        .await?;
+    for (user_id, blob) in &rows {
+        let secret = open(old, *user_id, blob).map_err(|_| {
+            anyhow::anyhow!(
+                "secret illisible avec l'ancienne clé (utilisateur {user_id}) : rotation abandonnée"
+            )
+        })?;
+        let sealed = seal(new, *user_id, &secret).map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(
+            open(new, *user_id, &sealed)
+                .map(|v| v == secret)
+                .unwrap_or(false),
+            "relecture avec la nouvelle clé impossible"
+        );
+        sqlx::query("UPDATE user_mfa SET secret_enc = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(sealed)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(rows.len())
 }
 
 // ---------- Second facteur ----------
@@ -576,6 +628,54 @@ async fn admin_reset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn key_rotation_reencrypts_all_secrets_or_nothing(pool: sqlx::PgPool) {
+        let (old, new) = ([7u8; 32], [9u8; 32]);
+        let mut users = vec![];
+        for i in 0..2 {
+            let (id,): (Uuid,) = sqlx::query_as(
+                "INSERT INTO users (email, password_hash, full_name) VALUES ($1,'x','Rot') RETURNING id",
+            )
+            .bind(format!("rot{i}@example.test"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let blob = seal(&old, id, format!("secret-{i}").as_bytes()).unwrap();
+            sqlx::query("INSERT INTO user_mfa (user_id, secret_enc) VALUES ($1,$2)")
+                .bind(id)
+                .bind(blob)
+                .execute(&pool)
+                .await
+                .unwrap();
+            users.push(id);
+        }
+        // Clé identique refusée ; mauvaise ancienne clé : abandon sans rien modifier.
+        assert!(rotate_key(&pool, &old, &old).await.is_err());
+        assert!(rotate_key(&pool, &[1u8; 32], &new).await.is_err());
+        let (before,): (Vec<u8>,) =
+            sqlx::query_as("SELECT secret_enc FROM user_mfa WHERE user_id = $1")
+                .bind(users[0])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(open(&old, users[0], &before).unwrap(), b"secret-0");
+
+        assert_eq!(rotate_key(&pool, &old, &new).await.unwrap(), 2);
+        for (i, id) in users.iter().enumerate() {
+            let (blob,): (Vec<u8>,) =
+                sqlx::query_as("SELECT secret_enc FROM user_mfa WHERE user_id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                open(&new, *id, &blob).unwrap(),
+                format!("secret-{i}").as_bytes()
+            );
+            assert!(open(&old, *id, &blob).is_err());
+        }
+    }
 
     // Vecteurs de test RFC 6238 (SHA-1, secret ASCII « 12345678901234567890 »), tronqués à 6 chiffres.
     #[test]

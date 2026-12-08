@@ -71,9 +71,17 @@ nav:
       - Employés: guide/employes.md
       - Contrats: guide/contrats.md
       - Congés: guide/conges.md
+      - Notes de frais: guide/notes-de-frais.md
+      - Recrutement: guide/recrutement.md
+      - Formation: guide/formation.md
+      - Notifications: guide/notifications.md
       - Paie: guide/paie.md
       - Pack paie RDC: guide/paie-rdc.md
       - Grille SMIG: guide/smig.md
+      - Rappels de salaire: guide/rappels-de-salaire.md
+      - Heures supplémentaires: guide/heures-supplementaires.md
+      - Avances et prêts: guide/avances-et-prets.md
+      - Modèles de paiement: guide/modeles-paiement.md
       - Modèles de contrat: guide/modeles-contrat.md
       - Pièces des employés: guide/documents.md
       - Pointage: guide/pointage.md
@@ -94,13 +102,17 @@ nav:
       - "ADR 0002 — Sessions serveur": architecture/decisions/0002-sessions-serveur.md
       - "ADR 0003 — Isolation des sociétés": architecture/decisions/0003-isolation-tenant.md
       - "ADR 0004 — Paie versionnée": architecture/decisions/0004-paie-versionnee.md
-  - Sécurité: security/security-model.md
+  - Sécurité:
+      - Modèle de sécurité: security/security-model.md
+      - Revue de novembre 2026: security/audit-2026-11.md
   - Exploitation:
       - Déploiement: operations/deployment.md
+      - Hébergement Fedora (maison): operations/fedora-maison.md
+      - Supervision (Prometheus): operations/supervision.md
       - Sauvegarde et restauration: operations/backup-restore.md
   - Référence:
       - API: reference/api.md
-      - API (détails): api/openapi.md
+      - API (détails des requêtes): api/openapi.md
       - Permissions: reference/permissions.md
       - Base de données: reference/base-de-donnees.md
       - Moteur de paie: reference/moteur-de-paie.md

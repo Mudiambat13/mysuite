@@ -15,7 +15,7 @@ La matrice complète est dans la [référence des permissions](../reference/perm
 
 ## Règles transversales
 
-- Un **manager** ne voit que ses **subordonnés directs**.
+- Un **manager** ne voit que ses **subordonnés directs** (congés, pointage, notes de frais).
 - **Personne** n'approuve ni ne corrige sa propre demande ou son propre pointage.
 - Un employé ne voit que **ses** bulletins, uniquement ceux des paies **clôturées**.
 - La **rémunération** n'est visible que par l'admin RH et le responsable paie ; chaque consultation est tracée.

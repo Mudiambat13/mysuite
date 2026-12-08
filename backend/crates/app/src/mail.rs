@@ -67,6 +67,15 @@ pub fn reset_body(company: &str, link: &str, minutes: i64) -> String {
     )
 }
 
+/// Corps d'un courriel de notification : titre général et lien seulement (aucun montant, motif ni donnée sensible).
+pub fn notification_body(company: &str, title: &str, link: &str) -> String {
+    format!(
+        "Bonjour,\n\n{title} ({company}).\n\nOuvrir MySuite : {link}\n\n\
+         Vous recevez ce message parce que vous avez activé les notifications par courriel ; \
+         vous pouvez les désactiver dans MySuite (page Notifications).\n"
+    )
+}
+
 pub async fn send_reset(
     cfg: &SmtpConfig,
     to: &str,
@@ -75,12 +84,35 @@ pub async fn send_reset(
     minutes: i64,
 ) -> Result<()> {
     let link = format!("{}{}", cfg.base_url, path);
+    send(
+        cfg,
+        to,
+        "MySuite : réinitialisation de votre mot de passe",
+        reset_body(company, &link, minutes),
+    )
+    .await
+}
+
+pub async fn send_notification(
+    cfg: &SmtpConfig,
+    to: &str,
+    company: &str,
+    title: &str,
+    path: &str,
+) -> Result<()> {
+    let link = format!("{}{}", cfg.base_url, path);
+    // Le titre vient d'un texte fixe de l'application ; on retire tout saut de ligne par prudence (en-têtes).
+    let subject = format!("MySuite : {}", title.replace(['\r', '\n'], " "));
+    send(cfg, to, &subject, notification_body(company, title, &link)).await
+}
+
+async fn send(cfg: &SmtpConfig, to: &str, subject: &str, body: String) -> Result<()> {
     let msg = Message::builder()
         .from(cfg.from.parse().context("SMTP_FROM invalide")?)
         .to(to.parse().context("adresse destinataire invalide")?)
-        .subject("MySuite : réinitialisation de votre mot de passe")
+        .subject(subject)
         .header(ContentType::TEXT_PLAIN)
-        .body(reset_body(company, &link, minutes))?;
+        .body(body)?;
     let builder = if cfg.starttls {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)?
     } else {
@@ -110,6 +142,17 @@ mod tests {
             starttls: true,
         };
         assert!(!format!("{c:?}").contains("secret-pw"));
+    }
+
+    #[test]
+    fn notification_body_is_generic_and_has_the_link() {
+        let b = notification_body(
+            "Société X",
+            "Note de frais à décider",
+            "https://rh.test/expenses",
+        );
+        assert!(b.contains("Note de frais à décider") && b.contains("https://rh.test/expenses"));
+        assert!(b.contains("désactiver"));
     }
 
     #[test]

@@ -16,12 +16,22 @@ Base : `/api/v1`. Authentification : cookie de session `mysuite_session` (`HttpO
 
 | Domaine | Routes |
 |---|---|
-| Santé | `GET /health`, `GET /health/ready` |
+| Hors `/api/v1` | `GET /health`, `GET /health/ready` (sondes), `GET /metrics` (Prometheus, jeton facultatif, non relayé par Caddy) |
 | Authentification | `POST /auth/login`, `/auth/login/mfa`, `/auth/logout`, `/auth/switch-tenant`, `/auth/change-password`, `/auth/reset-password` ; `GET /auth/me`, `/auth/sessions` ; `DELETE /auth/sessions/{id}` |
 | MFA | `GET /auth/mfa` ; `POST /auth/mfa/setup`, `/enable`, `/disable`, `/recovery-codes` |
 | Plateforme | `GET/POST /platform/tenants` |
 | Utilisateurs | `GET/POST /users` ; `PUT /users/{id}/role` ; `POST /users/{id}/mfa-reset`, `/password-reset` |
 | Organisation | `/org/sites`, `/org/departments`, `/org/positions` (GET/POST) |
+| Formation | `GET/POST /training/courses`, `POST /training/courses/{id}/active`, `GET/POST /training/sessions`, `POST /training/sessions/{id}/cancel`, `GET/POST /training/enrollments` (`scope=mine\|team\|all`, `status`, `expiring_days`), `POST /training/enrollments/{id}/decide\|outcome\|cancel` |
+| Préférences de notification | `GET/PUT /notifications/preferences` (courriel, désactivé par défaut) |
+| Notifications | `GET /notifications?unread=true`, `GET /notifications/count`, `POST /notifications/{id}/read`, `POST /notifications/read-all` (chacun ne voit que les siennes) |
+| Recrutement | `GET/POST /recruitment/stages`, `POST /recruitment/stages/{id}` ; `GET/POST /recruitment/openings`, `POST /recruitment/openings/{id}/status` ; `GET/POST /recruitment/openings/{id}/applications` ; `GET /recruitment/applications/{id}`, `POST …/move`, `POST …/evaluations`, `POST …/hire` ; `POST /recruitment/candidates/{id}/anonymize` (`recruitment_read` / `recruitment_manage`, RH seulement) |
+| Notes de frais | `GET/POST /expenses/categories`, `POST /expenses/categories/{id}/active` (`expense_categories_manage`) ; `GET /expenses/claims?scope=mine\|team\|all&status=`, `GET /expenses/claims/{id}`, `POST /expenses/claims` (`expense_own`), `POST /expenses/claims/{id}/decision` (`expense_approve`), `POST /expenses/claims/{id}/cancel` (auteur), `POST /expenses/claims/{id}/pay` (`expense_pay`) |
+| Avances et prêts | `GET /payroll/loans?status=&employee_id=` et `GET /payroll/loans/{id}/installments` (`payroll_read`), `POST /employees/{id}/loans`, `POST /payroll/loans/{id}/approve` (autre personne que le créateur), `POST /payroll/loans/{id}/cancel` (`payroll_manage`, motif) |
+| Heures supplémentaires | `GET /payroll/overtime?year=&month=&status=&employee_id=` (`payroll_read`), `POST /employees/{id}/overtime`, `POST /payroll/overtime/{id}/approve` (autre personne que le créateur), `POST /payroll/overtime/{id}/cancel` (`payroll_manage`, motif) |
+| Rappels de salaire | `GET /payroll/back-pays?status=&employee_id=` (`payroll_read`), `POST /employees/{id}/back-pays`, `POST /payroll/back-pays/{id}/approve` (autre personne que le créateur), `POST /payroll/back-pays/{id}/cancel` (`payroll_manage`) |
+| Modèles de paiement | `GET/POST /payment-templates` (`compensation_read` / `compensation_manage`), `POST /payment-templates/{id}/archive`, `POST /payment-details/import` (`dry_run` possible), `GET /payroll/runs/{id}/payments.csv?template_id=` |
+| Paiements | `GET/POST /employees/{id}/payment-details` (`compensation_read` / `compensation_manage`, compte masqué), `GET /payroll/runs/{id}/payments` et `.csv` (`payroll_manage`, paie validée ou clôturée hors simulation) |
 | Politique MFA | `GET/PUT /security/policy` (`users_manage`) ; les sessions sans MFA reçoivent `403 mfa_enrollment_required` sauf sur `/auth/*` |
 | Pièces | `GET/POST /employees/{id}/documents` (POST : corps = octets du fichier, `?name&kind&expires_on`), `GET /documents/{id}/download`, `DELETE /documents/{id}`, `GET /documents/expiring?days=` (`documents_read` / `documents_manage`) |
 | Modèles de contrat | `GET/POST /contract-templates` (POST : `contracts_manage`), `GET /contract-templates/{id}`, `GET /contracts/{id}/document.pdf?template_id=` (`contracts_read`) |
@@ -36,7 +46,7 @@ Base : `/api/v1`. Authentification : cookie de session `mysuite_session` (`HttpO
 | Badgeuses | `/attendance/devices`, `/devices/{id}/revoke`, `/badges`, `/badges/{id}`, `/import`, `/punches`, `/punches/reprocess` ; `POST /device/punches` |
 | Rapports | `/reports/headcount`, `/movements`, `/absences`, `/payroll-cost` (+ `.csv`), `/dashboard`, `/audit` |
 
-Détails des corps de requête pour la sécurité et le pointage : [API (détails)](../api/openapi.md).
+Les corps de requête de l'authentification, du pointage et des badgeuses sont détaillés dans [API : détails des requêtes](../api/openapi.md).
 
 !!! info "OpenAPI"
-    La génération OpenAPI (utoipa) n'est pas encore livrée ; voir la [feuille de route](../roadmap.md).
+    Il n'y a pas de spécification OpenAPI générée ; cette page est rédigée à la main. Voir la [feuille de route](../roadmap.md).

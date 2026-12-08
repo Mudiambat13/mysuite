@@ -6,7 +6,7 @@ import { api } from '../../lib/api'
 import { useAuth } from '../../app/auth'
 import { date, money } from '../../lib/format'
 import DocumentsTab from './DocumentsTab'
-import type { Compensation, Dependents, Employee, PayItem, WageClass } from '../../lib/types'
+import type { Compensation, Dependents, Employee, PayItem, WageClass, PaymentDetail } from '../../lib/types'
 import {
   Button,
   Card,
@@ -91,12 +91,42 @@ function CompensationTab({ id }: { id: string }) {
   const wf = useForm<{ class_no: string; effective_from: string }>()
   const addClass = useMutation({
     mutationFn: (v: { class_no: string; effective_from: string }) =>
-      api.post(`/employees/${id}/wage-class`, { class_no: Number(v.class_no), effective_from: v.effective_from }),
+      api.post(`/employees/${id}/wage-class`, {
+        class_no: Number(v.class_no),
+        effective_from: v.effective_from,
+      }),
     onSuccess: async () => {
       wf.reset()
       await qc.invalidateQueries({ queryKey: ['wage-class', id] })
     },
   })
+  const pays = useQuery({
+    queryKey: ['payment-details', id],
+    queryFn: () => api.get<PaymentDetail[]>(`/employees/${id}/payment-details`),
+  })
+  const payForm = useForm<{
+    method: string
+    provider: string
+    account: string
+    holder_name: string
+    effective_from: string
+  }>({
+    defaultValues: { method: 'bank' },
+  })
+  const addPay = useMutation({
+    mutationFn: (v: {
+      method: string
+      provider: string
+      account: string
+      holder_name: string
+      effective_from: string
+    }) => api.post(`/employees/${id}/payment-details`, v),
+    onSuccess: async () => {
+      payForm.reset({ method: 'bank' })
+      await qc.invalidateQueries({ queryKey: ['payment-details', id] })
+    },
+  })
+  const payMethod = payForm.watch('method')
   const manage = can('compensation_manage')
 
   return (
@@ -225,6 +255,72 @@ function CompensationTab({ id }: { id: string }) {
               {(i) => <Input id={i} type="date" required {...wf.register('effective_from')} />}
             </Field>
             <Button type="submit" loading={addClass.isPending}>
+              Enregistrer
+            </Button>
+          </form>
+        )}
+      </Card>
+      <Card title="Coordonnées de paiement">
+        {pays.isLoading ? (
+          <Skeleton rows={1} />
+        ) : pays.isError ? (
+          <ErrorBox error={pays.error} />
+        ) : pays.data!.length === 0 ? (
+          <EmptyState
+            title="Aucune coordonnée"
+            hint="Sans coordonnées, l'employé est exclu de l'export des paiements."
+          />
+        ) : (
+          <Table head={['Effectif au', 'Mode', 'Banque ou opérateur', 'Compte', 'Titulaire']}>
+            {pays.data!.map((d) => (
+              <tr key={d.id}>
+                <Td>{date(d.effective_from)}</Td>
+                <Td>
+                  {{ bank: 'Virement bancaire', mobile_money: 'Mobile money', cash: 'Espèces' }[d.method]}
+                </Td>
+                <Td>{d.provider ?? '—'}</Td>
+                <Td className="font-mono text-xs">{d.account_masked ?? '—'}</Td>
+                <Td>{d.holder_name ?? '—'}</Td>
+              </tr>
+            ))}
+          </Table>
+        )}
+        {manage && (
+          <form
+            onSubmit={payForm.handleSubmit((v) => addPay.mutate(v))}
+            className="mt-4 grid items-end gap-3 sm:grid-cols-3"
+          >
+            {addPay.isError && (
+              <div className="sm:col-span-3">
+                <ErrorBox error={addPay.error} />
+              </div>
+            )}
+            <Field label="Mode">
+              {(i) => (
+                <Select id={i} {...payForm.register('method')}>
+                  <option value="bank">Virement bancaire</option>
+                  <option value="mobile_money">Mobile money</option>
+                  <option value="cash">Espèces</option>
+                </Select>
+              )}
+            </Field>
+            {payMethod !== 'cash' && (
+              <>
+                <Field label="Banque ou opérateur">
+                  {(i) => <Input id={i} required {...payForm.register('provider')} />}
+                </Field>
+                <Field label="Compte ou numéro">
+                  {(i) => <Input id={i} required autoComplete="off" {...payForm.register('account')} />}
+                </Field>
+                <Field label="Titulaire (si différent)">
+                  {(i) => <Input id={i} {...payForm.register('holder_name')} />}
+                </Field>
+              </>
+            )}
+            <Field label="Effectif au">
+              {(i) => <Input id={i} type="date" required {...payForm.register('effective_from')} />}
+            </Field>
+            <Button type="submit" loading={addPay.isPending}>
               Enregistrer
             </Button>
           </form>

@@ -1,6 +1,7 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: docker.io/library/postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -15,15 +16,55 @@ services:
   api:
     build: ./backend
     env_file: .env
+    restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
 
   web:
     build: ./frontend
+    restart: unless-stopped
     depends_on: [api]
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
     ports:
-      - "8081:80"
+      - "${HTTP_PORT:-8081}:80"
+      # HTTPS : seulement utile avec un nom de domaine dans SITE_ADDRESS (certificat automatique).
+      - "${HTTPS_PORT:-8443}:443"
+    volumes:
+      - caddydata:/data
+
+  # Stockage objet optionnel : `docker compose --profile s3 up` puis STORAGE_BACKEND=s3 dans .env.
+  # Créez le bucket (S3_BUCKET) depuis la console ou `mc mb`. Épinglez l'image par empreinte en production.
+  minio:
+    profiles: ["s3"]
+    image: docker.io/minio/minio
+    restart: unless-stopped
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY}
+    volumes:
+      - objdata:/data
+
+  # Supervision optionnelle : `docker compose --profile monitoring up -d` (Prometheus sur 127.0.0.1:9090 seulement).
+  prometheus:
+    profiles: ["monitoring"]
+    image: docker.io/prom/prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro,Z
+      - promdata:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on: [api]
 
 volumes:
+  promdata:
   dbdata:
+  objdata:
+  caddydata:

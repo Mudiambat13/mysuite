@@ -28,6 +28,17 @@ Source de vérité : `backend/crates/shared/src/permissions.rs`. Tableau ci-dess
 | `attendance_manage` | ✔ | ✔ | | | | |
 | `reports_read` | ✔ | ✔ | ✔ | | | ✔ |
 | `audit_read` | ✔ | | | | | ✔ |
+| `expense_own` | ✔ | ✔ | ✔ | ✔ | ✔ | |
+| `expense_approve` | ✔ | ✔ | | ✔ (équipe) | | |
+| `expense_read_all` | ✔ | ✔ | ✔ | | | ✔ |
+| `expense_pay` | ✔ | | ✔ | | | |
+| `expense_categories_manage` | ✔ | ✔ | ✔ | | | |
+| `training_own` | ✔ | ✔ | ✔ | ✔ | ✔ | |
+| `training_approve` | ✔ | ✔ | | ✔ (équipe) | | |
+| `training_read_all` | ✔ | ✔ | | | | ✔ |
+| `training_manage` | ✔ | ✔ | | | | |
+| `recruitment_read` | ✔ | ✔ | | | | |
+| `recruitment_manage` | ✔ | ✔ | | | | |
 
 !!! note "Administrateur de plateforme"
     Le drapeau `is_platform_admin` (hors matrice) donne accès à la page **Plateforme** (création de sociétés) mais pas aux données d'une société.

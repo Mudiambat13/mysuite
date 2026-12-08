@@ -1,8 +1,6 @@
-# API
+# API : détails des requêtes
 
-Base : `/api/v1`. Erreurs : `{ "code", "message", "correlation_id" }`. Toute requête modifiante exige l'en-tête `X-Requested-With: mysuite`. Pagination `?page=&limit=` (limite max 100).
-OpenAPI généré (utoipa) : **non livré** (voir `ROADMAP.md`). Routes : `auth/*`, `platform/tenants`, `users`, `org/{sites,departments,positions}`, `employees` (+ `/me`, `/export.csv`, `/{id}/compensation`, `/{id}/pay-items`), `leave/{types,balances,requests}`, `payroll/{rule-sets,periods,runs}`, `payslips/{me,id,id/pdf}`, `contracts` (+ `/expiring`, `/{id}/terminate`, `/{id}/amendments`), `reports/{headcount,movements,absences,payroll-cost}` (+ `.csv` pour les trois derniers), `dashboard`, `audit`. Sondes : `/health`, `/health/ready`.
-
+Cette page détaille les corps de requête de l'authentification, du pointage et des badgeuses. La liste des routes, les conventions (CSRF, erreurs, pagination, codes HTTP) et les permissions sont dans la [référence de l'API](../reference/api.md). Il n'existe pas de spécification OpenAPI générée.
 
 ## Sécurité du compte
 

@@ -2782,3 +2782,2050 @@ async fn company_can_require_mfa_and_unenrolled_users_can_only_enroll(pool: PgPo
     let (_, audit) = hr.get("/audit?limit=100").await;
     assert!(audit.to_string().contains("tenant.mfa_policy"));
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn payment_orders_export_masks_accounts_and_needs_a_validated_run(pool: PgPool) {
+    let (mut hr, mut pay1, mut pay2, e1, _e2) = payroll_setup(&pool).await;
+    let (_, rs) = pay1
+        .post("/payroll/rule-sets", json!({"country": "CD", "name": "Test", "effective_from": "2025-01-01", "params": rules()}))
+        .await;
+    let rs_id = rs["id"].as_str().unwrap().to_string();
+    pay2.post(
+        &format!("/payroll/rule-sets/{rs_id}/approve"),
+        json!({"source": "Texte officiel de test, art. 1", "verified_on": "2026-01-02"}),
+    )
+    .await;
+    let (_, period) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 1}))
+        .await;
+    let (_, run) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": period["id"], "rule_set_id": rs_id}),
+        )
+        .await;
+    let run_id = run["run"]["id"].as_str().unwrap().to_string();
+
+    // Coordonnées : validations et droits.
+    let uri = format!("/employees/{e1}/payment-details");
+    let bad = |m: &str, a: Option<&str>| json!({"method": m, "provider": "Banque X", "account": a, "effective_from": "2025-01-01"});
+    assert_eq!(
+        hr.post(&uri, bad("bank", None)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        hr.post(&uri, bad("bank", Some("12;DROP"))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        hr.post(&uri, bad("cash", Some("123456"))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut paul = Client::new(&pool);
+    paul.login("paul@foxtrot.test").await;
+    assert_eq!(
+        paul.post(&uri, bad("bank", Some("CD12 3456 7890"))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(paul.get(&uri).await.0, StatusCode::FORBIDDEN);
+    let (st, d) = hr.post(&uri, bad("bank", Some("CD12 3456 7890"))).await;
+    assert_eq!(st, StatusCode::CREATED, "{d}");
+    assert_eq!(d["account_masked"], "••••7890");
+    assert!(
+        !d.to_string().contains("3456"),
+        "le compte n'est jamais renvoyé en clair : {d}"
+    );
+    let (_, l) = hr.get(&uri).await;
+    assert!(!l.to_string().contains("3456"));
+
+    // Paie non validée : pas d'ordres de paiement.
+    assert_eq!(
+        pay1.get(&format!("/payroll/runs/{run_id}/payments"))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        pay1.post(&format!("/payroll/runs/{run_id}/validate"), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    // Les RH n'exportent pas les paiements ; la paie, si.
+    assert_eq!(
+        hr.get(&format!("/payroll/runs/{run_id}/payments")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, p) = pay1.get(&format!("/payroll/runs/{run_id}/payments")).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["ready"].as_array().unwrap().len(), 1);
+    assert_eq!(p["missing"].as_array().unwrap().len(), 1);
+    assert!(!p.to_string().contains("3456"));
+    let (st, _ct, csv) = get_text(&pay1, &format!("/payroll/runs/{run_id}/payments.csv")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        csv.contains("CD1234567890") && csv.contains("PAIE-2026-01-"),
+        "{csv}"
+    );
+    assert_eq!(
+        csv.lines().count(),
+        2,
+        "en-tête + 1 ordre (l'autre employé n'a pas de coordonnées)"
+    );
+
+    // Autre société : 404. Audit sans numéro de compte.
+    make_tenant(&pool, "kilo", "hr@kilo.test").await;
+    let mut other = Client::new(&pool);
+    other.login("hr@kilo.test").await;
+    assert_eq!(other.get(&uri).await.0, StatusCode::NOT_FOUND);
+    let (_, audit) = hr.get("/audit?limit=100").await;
+    let a = audit.to_string();
+    assert!(a.contains("employee.payment_details"));
+    assert!(!a.contains("3456"), "numéro de compte dans l'audit");
+    let (_, audit) = hr.get("/audit?limit=100").await;
+    assert!(audit.to_string().contains("payroll.payments_export"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn back_pays_are_traceable_approved_by_two_and_never_rewrite_closed_payslips(pool: PgPool) {
+    let (mut hr, mut pay1, mut pay2, e1, _e2) = payroll_setup(&pool).await;
+    let (_, rs) = pay1
+        .post("/payroll/rule-sets", json!({"country": "CD", "name": "Test", "effective_from": "2025-01-01", "params": rules()}))
+        .await;
+    let rs_id = rs["id"].as_str().unwrap().to_string();
+    pay2.post(
+        &format!("/payroll/rule-sets/{rs_id}/approve"),
+        json!({"source": "Texte officiel de test, art. 1", "verified_on": "2026-01-02"}),
+    )
+    .await;
+    let gross_of = |run: &Value, emp: &str| -> f64 {
+        run["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["employee_id"] == emp)
+            .unwrap()["gross"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    // Janvier : validée puis clôturée.
+    let (_, p1) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 1}))
+        .await;
+    let (_, run1) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": p1["id"], "rule_set_id": rs_id}),
+        )
+        .await;
+    let run1_id = run1["run"]["id"].as_str().unwrap().to_string();
+    let jan_gross = gross_of(&run1, &e1);
+    assert_eq!(
+        pay1.post(&format!("/payroll/runs/{run1_id}/validate"), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        pay1.post(&format!("/payroll/runs/{run1_id}/close"), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    // Régularisation de janvier : motif obligatoire ; paiement dans un mois figé refusé.
+    let uri = format!("/employees/{e1}/back-pays");
+    let body = |pay: &str, reason: Option<&str>| json!({"label": "Rappel indexation", "amount": "300", "origin_from": "2026-01", "origin_to": "2026-01", "payment_date": pay, "reason": reason});
+    assert_eq!(
+        pay1.post(&uri, body("2026-02-20", None)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        pay1.post(&uri, body("2026-01-31", Some("Erreur de taux constatée")))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let mut paul = Client::new(&pool);
+    paul.login("paul@foxtrot.test").await;
+    assert_eq!(
+        paul.post(&uri, body("2026-02-20", Some("Erreur de taux constatée")))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, bp) = pay1
+        .post(&uri, body("2026-02-20", Some("Erreur de taux constatée")))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bp}");
+    assert_eq!(bp["status"], "pending");
+    assert_eq!(bp["regularization_of_run_id"], run1_id.as_str());
+    let bp_id = bp["id"].as_str().unwrap().to_string();
+
+    // Quatre yeux : le créateur n'approuve pas.
+    assert_eq!(
+        pay1.post(&format!("/payroll/back-pays/{bp_id}/approve"), json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Février : un rappel en attente bloque la validation ; approuvé, il est inclus au brut de février.
+    let (_, p2) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 2}))
+        .await;
+    let (_, run2) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": p2["id"], "rule_set_id": rs_id}),
+        )
+        .await;
+    let run2_id = run2["run"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        gross_of(&run2, &e1),
+        jan_gross,
+        "rappel non approuvé : pas inclus"
+    );
+    assert_eq!(
+        pay1.post(&format!("/payroll/runs/{run2_id}/validate"), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        pay2.post(&format!("/payroll/back-pays/{bp_id}/approve"), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // Approuvé après le calcul : validation toujours bloquée jusqu'au recalcul.
+    assert_eq!(
+        pay1.post(&format!("/payroll/runs/{run2_id}/validate"), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (st, run2) = pay1
+        .post(&format!("/payroll/runs/{run2_id}/recalculate"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{run2}");
+    let (_, run2) = pay1.get(&format!("/payroll/runs/{run2_id}")).await;
+    assert_eq!(gross_of(&run2, &e1), jan_gross + 300.0);
+    assert_eq!(
+        pay1.post(&format!("/payroll/runs/{run2_id}/validate"), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, applied) = pay1.get("/payroll/back-pays?status=applied").await;
+    assert_eq!(applied.as_array().unwrap().len(), 1);
+    assert_eq!(applied[0]["applied_run_id"], run2_id.as_str());
+
+    // Bulletin d'origine intact ; rappel appliqué ni annulable ni modifiable (même en SQL).
+    let (_, run1_after) = pay1.get(&format!("/payroll/runs/{run1_id}")).await;
+    assert_eq!(gross_of(&run1_after, &e1), jan_gross);
+    let (st, _) = pay1
+        .post(
+            &format!("/payroll/back-pays/{bp_id}/cancel"),
+            json!({"reason": "essai d'annulation"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(
+        sqlx::query("UPDATE payroll_back_pays SET amount = 1 WHERE id = $1::uuid")
+            .bind(&bp_id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM payroll_back_pays")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE payroll_items SET gross = 1 WHERE run_id = $1::uuid")
+            .bind(&run1_id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    // Exercice antérieur : calcul refusé tant que le jeu de règles ne définit pas le traitement.
+    let (_, prior) = pay1
+        .post(&uri, json!({"label": "Rappel 2025", "amount": "100", "origin_from": "2025-03", "origin_to": "2025-04", "payment_date": "2026-03-10"}))
+        .await;
+    let prior_id = prior["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        prior["regularization_of_run_id"],
+        Value::Null,
+        "période jamais payée dans MySuite : pas de régularisation"
+    );
+    pay2.post(&format!("/payroll/back-pays/{prior_id}/approve"), json!({}))
+        .await;
+    let (_, p3) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 3}))
+        .await;
+    let (st, err) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": p3["id"], "rule_set_id": rs_id}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(err.to_string().contains("prior_fiscal_year"), "{err}");
+    let (st, _) = pay1
+        .post(
+            &format!("/payroll/back-pays/{prior_id}/cancel"),
+            json!({"reason": "traitement fiscal non défini"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": p3["id"], "rule_set_id": rs_id}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, audit) = hr.get("/audit?limit=200").await;
+    let a = audit.to_string();
+    for act in ["back_pay.create", "back_pay.approve", "back_pay.cancel"] {
+        assert!(a.contains(act), "{act}");
+    }
+    assert!(a.contains("Erreur de taux constatée"), "le motif est tracé");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn payment_templates_are_versioned_validated_and_drive_import_and_export(pool: PgPool) {
+    let (mut hr, mut pay1, mut pay2, e1, _e2) = payroll_setup(&pool).await;
+    let mut paul = Client::new(&pool);
+    paul.login("paul@foxtrot.test").await;
+    let export = json!({"name": "Banque Y", "direction": "export", "provider_kind": "bank", "provider_name": "Banque Y",
+        "config": {"delimiter": ";", "decimal_separator": ",", "amount_decimals": 2, "bom": false, "only_methods": ["bank"],
+                   "method_labels": {"bank": "VIR"}, "filename": "BY-{period}.txt",
+                   "columns": [{"header": "Compte", "source": "account"}, {"header": "Montant", "source": "net"}, {"header": "Type", "source": "method"}]}});
+    assert_eq!(
+        paul.post("/payment-templates", export.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut bad = export.clone();
+    bad["config"]["columns"] = json!([{"header": "X", "source": "salaire_base"}]);
+    assert_eq!(
+        hr.post("/payment-templates", bad).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (st, t1) = hr.post("/payment-templates", export.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{t1}");
+    let (_, t2) = hr.post("/payment-templates", export.clone()).await;
+    assert_eq!(
+        (t1["version"].as_i64(), t2["version"].as_i64()),
+        (Some(1), Some(2))
+    );
+    let tid = t2["id"].as_str().unwrap().to_string();
+    assert!(
+        sqlx::query("UPDATE payment_templates SET config = '{}'::jsonb WHERE id = $1::uuid")
+            .bind(&tid)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "une version est immuable"
+    );
+
+    // Import : tout ou rien, validation à blanc.
+    let (_, imp) = hr
+        .post("/payment-templates", json!({"name": "Fichier RH", "direction": "import", "provider_kind": "generic",
+            "config": {"delimiter": ";", "columns": {"matricule": "Matr", "account": "Compte", "method": "Type"},
+                       "method_map": {"VIR": "bank"}, "default_provider": "Banque Y"}}))
+        .await;
+    let imp_id = imp["id"].as_str().unwrap().to_string();
+    let (matricule,): (String,) =
+        sqlx::query_as("SELECT matricule FROM employees WHERE id = $1::uuid")
+            .bind(&e1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let run_import = |csv: String, dry: bool| json!({"template_id": imp_id, "csv": csv, "effective_from": "2026-01-01", "dry_run": dry});
+    let with_error = format!("Matr;Compte;Type\n{matricule};CD12 3456 7890;VIR\nZZZ;1234;VIR\n");
+    let (st, r) = hr
+        .post(
+            "/payment-details/import",
+            run_import(with_error.clone(), true),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(
+        (
+            r["errors"].as_array().unwrap().len(),
+            r["imported"].as_i64()
+        ),
+        (1, Some(0))
+    );
+    assert!(!r.to_string().contains("3456"), "aperçu masqué");
+    let (_, r) = hr
+        .post("/payment-details/import", run_import(with_error, false))
+        .await;
+    assert_eq!(r["imported"], 0, "une erreur bloque l'import réel");
+    assert_eq!(
+        hr.get(&format!("/employees/{e1}/payment-details"))
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let ok = format!("Matr;Compte;Type\n{matricule};CD12 3456 7890;VIR\n");
+    let (_, r) = hr
+        .post("/payment-details/import", run_import(ok, false))
+        .await;
+    assert_eq!(r["imported"], 1, "{r}");
+    assert_eq!(
+        hr.get(&format!("/employees/{e1}/payment-details")).await.1[0]["account_masked"],
+        "••••7890"
+    );
+
+    // Export avec modèle sur une paie validée.
+    let (_, rs) = pay1
+        .post("/payroll/rule-sets", json!({"country": "CD", "name": "Test", "effective_from": "2025-01-01", "params": rules()}))
+        .await;
+    let rs_id = rs["id"].as_str().unwrap().to_string();
+    pay2.post(
+        &format!("/payroll/rule-sets/{rs_id}/approve"),
+        json!({"source": "Texte officiel de test, art. 1", "verified_on": "2026-01-02"}),
+    )
+    .await;
+    let (_, p) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 1}))
+        .await;
+    let (_, run) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": p["id"], "rule_set_id": rs_id}),
+        )
+        .await;
+    let run_id = run["run"]["id"].as_str().unwrap().to_string();
+    pay1.post(&format!("/payroll/runs/{run_id}/validate"), json!({}))
+        .await;
+    let (st, _ct, text) = get_text(
+        &pay1,
+        &format!("/payroll/runs/{run_id}/payments.csv?template_id={tid}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "Compte;Montant;Type");
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[1].starts_with("CD1234567890;")
+            && lines[1].ends_with(";VIR")
+            && lines[1].contains(','),
+        "{text}"
+    );
+
+    // Autre société : modèle introuvable ; version archivée : plus utilisable.
+    make_tenant(&pool, "lima", "hr@lima.test").await;
+    let mut other = Client::new(&pool);
+    other.login("hr@lima.test").await;
+    assert_eq!(
+        other
+            .get("/payment-templates")
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        other
+            .post(&format!("/payment-templates/{tid}/archive"), json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        hr.post(&format!("/payment-templates/{tid}/archive"), json!({}))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (st, _, _) = get_text(
+        &pay1,
+        &format!("/payroll/runs/{run_id}/payments.csv?template_id={tid}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (_, audit) = hr.get("/audit?limit=100").await;
+    let a = audit.to_string();
+    for act in [
+        "payment_template.create",
+        "payment_template.archive",
+        "payment_details.import",
+        "payroll.payments_export",
+    ] {
+        assert!(a.contains(act), "{act}");
+    }
+    assert!(!a.contains("3456"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn auth_endpoints_are_rate_limited_per_ip_without_touching_other_routes(pool: PgPool) {
+    let mut cfg = Config::for_tests();
+    cfg.auth_rate_limit = 5;
+    let app = build_router(AppState::new(pool.clone(), cfg));
+    let attempt = |ip: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("x-requested-with", "mysuite")
+                    .header("x-forwarded-for", ip)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"nobody@x.test","password":"wrong-password-1"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    for _ in 0..5 {
+        assert_eq!(attempt("203.0.113.9").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(attempt("203.0.113.9").await, StatusCode::TOO_MANY_REQUESTS);
+    // Une autre source n'est pas pénalisée.
+    assert_eq!(attempt("203.0.113.10").await, StatusCode::UNAUTHORIZED);
+    // Les routes ordinaires ne sont pas limitées.
+    let me = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header("x-forwarded-for", "203.0.113.9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Nécessite un service S3 local (ex. `moto_server`) : S3_TEST_ENDPOINT, S3_TEST_BUCKET (créé au préalable),
+/// S3_TEST_ACCESS_KEY, S3_TEST_SECRET_KEY. Ignoré sinon.
+#[sqlx::test(migrations = "../../migrations")]
+async fn documents_can_live_in_object_storage_with_integrity_check(pool: PgPool) {
+    let Ok(endpoint) = std::env::var("S3_TEST_ENDPOINT") else {
+        eprintln!("S3_TEST_ENDPOINT absent : test ignoré");
+        return;
+    };
+    let s3 = mysuite_app::blob::S3Config {
+        endpoint,
+        bucket: std::env::var("S3_TEST_BUCKET").unwrap(),
+        region: "us-east-1".into(),
+        access_key: std::env::var("S3_TEST_ACCESS_KEY").unwrap(),
+        secret_key: std::env::var("S3_TEST_SECRET_KEY").unwrap(),
+        path_style: true,
+    };
+    let (hr0, _pay1, _pay2, e1, _e2) = payroll_setup(&pool).await;
+    let mut cfg = Config::for_tests();
+    cfg.s3 = Some(s3.clone());
+    let hr = Client {
+        app: build_router(AppState::new(pool.clone(), cfg)),
+        cookie: hr0.cookie.clone(),
+    };
+    let store = mysuite_app::blob::BlobStore::new(&s3).unwrap();
+    let pdf = b"%PDF-1.4\nobjet dans le bucket\n".to_vec();
+
+    let (st, body) = raw_send(
+        &hr,
+        "POST",
+        &format!("/employees/{e1}/documents?name=cni&kind=identity"),
+        pdf.clone(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let did = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (key, inline): (Option<String>, bool) = sqlx::query_as(
+        "SELECT object_key, content IS NOT NULL FROM employee_documents WHERE id = $1::uuid",
+    )
+    .bind(&did)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let key = key.expect("clé d'objet enregistrée");
+    assert!(!inline, "le contenu n'est plus en base");
+
+    let (st, bytes) = raw_send(&hr, "GET", &format!("/documents/{did}/download"), vec![]).await;
+    assert_eq!((st, bytes), (StatusCode::OK, pdf.clone()));
+
+    // Objet remplacé dans le bucket : l'empreinte SHA-256 conservée en base le détecte.
+    store
+        .put(&key, "application/pdf", b"%PDF-1.4\nfalsifie\n".to_vec())
+        .await
+        .unwrap();
+    let (st, _) = raw_send(&hr, "GET", &format!("/documents/{did}/download"), vec![]).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Suppression : l'objet est retiré du bucket et la base ne garde que les métadonnées.
+    assert_eq!(
+        raw_send(&hr, "DELETE", &format!("/documents/{did}"), vec![])
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        store.get(&key, "peu importe").await.is_err(),
+        "objet supprimé"
+    );
+    let (k, d): (Option<String>, bool) = sqlx::query_as(
+        "SELECT object_key, deleted_at IS NOT NULL FROM employee_documents WHERE id = $1::uuid",
+    )
+    .bind(&did)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(k.is_none() && d);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn mid_month_hires_are_prorated_only_with_the_configured_method(pool: PgPool) {
+    let (mut hr, mut pay1, mut pay2, e1, _e2) = payroll_setup(&pool).await;
+    // Deux entrées en cours de mois, salaire 1 000 : le 16 mars (16 jours sur 31) et le 16 avril (15 sur 30).
+    let mut hire = async |matricule: &str, date: &str| -> String {
+        let (st, e) = hr
+            .post("/employees", json!({"matricule": matricule, "first_name": "Nina", "last_name": "Test", "hire_date": date}))
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{e}");
+        let id = e["id"].as_str().unwrap().to_string();
+        let (st, _) = pay1
+            .post(
+                &format!("/employees/{id}/compensation"),
+                json!({"base_salary": "1000.00", "effective_from": date}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED);
+        id
+    };
+    let e3 = hire("P-3", "2026-03-16").await;
+    let e4 = hire("P-4", "2026-04-16").await;
+
+    let mut run = async |name: &str, proration: Option<Value>, month: u32| -> Value {
+        let mut params = rules();
+        if let Some(p) = proration {
+            params["proration"] = p;
+        }
+        let (st, rs) = pay1
+            .post("/payroll/rule-sets", json!({"country": "CD", "name": name, "effective_from": "2026-01-01", "params": params}))
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{rs}");
+        let rs_id = rs["id"].as_str().unwrap().to_string();
+        pay2.post(
+            &format!("/payroll/rule-sets/{rs_id}/approve"),
+            json!({"source": "Texte de test", "verified_on": "2026-01-02"}),
+        )
+        .await;
+        let (_, p) = pay1
+            .post("/payroll/periods", json!({"year": 2026, "month": month}))
+            .await;
+        let (st, r) = pay1
+            .post(
+                "/payroll/runs",
+                json!({"period_id": p["id"], "rule_set_id": rs_id}),
+            )
+            .await;
+        assert!(
+            st == StatusCode::CREATED || st == StatusCode::OK,
+            "{st} {r}"
+        );
+        r
+    };
+    let item = |r: &Value, emp: &str| -> Value {
+        r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["employee_id"] == emp)
+            .unwrap()
+            .clone()
+    };
+    // Sans méthode configurée : le mois est payé en entier.
+    let march = run("sans prorata", None, 3).await;
+    assert_eq!(item(&march, &e3)["gross"], "1000.00");
+    // Jours calendaires : 1 000 × 15/30 ; l'employé présent tout le mois n'est pas touché ; la présence est tracée.
+    let april = run(
+        "jours calendaires",
+        Some(json!({"mode": "calendar_days"})),
+        4,
+    )
+    .await;
+    let nina = item(&april, &e4);
+    assert_eq!(nina["gross"], "500.00");
+    let (presence,): (Value,) =
+        sqlx::query_as("SELECT input->'presence' FROM payroll_items WHERE employee_id = $1::uuid")
+            .bind(&e4)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(presence, json!([15, 30]));
+    assert_eq!(item(&april, &e1)["gross"], "1000.00");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn overtime_is_parametrable_approved_by_a_second_person_and_applied_once(pool: PgPool) {
+    let (mut hr, mut pay1, mut pay2, _e1, _e2) = payroll_setup(&pool).await;
+    let (st, e) = hr
+        .post("/employees", json!({"matricule": "HS-1", "first_name": "Omar", "last_name": "Test", "hire_date": "2026-01-01"}))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{e}");
+    let emp = e["id"].as_str().unwrap().to_string();
+    let (st, _) = pay1
+        .post(
+            &format!("/employees/{emp}/compensation"),
+            json!({"base_salary": "1000.00", "effective_from": "2026-01-01"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let mk_rules = |overtime: Option<Value>| {
+        let mut p = rules();
+        if let Some(o) = overtime {
+            p["overtime"] = o;
+        }
+        p
+    };
+    let mut approved_rule_set = async |name: &str, overtime: Option<Value>| -> String {
+        let (st, rs) = pay1
+            .post("/payroll/rule-sets", json!({"country": "CD", "name": name, "effective_from": "2026-01-01", "params": mk_rules(overtime)}))
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{rs}");
+        let id = rs["id"].as_str().unwrap().to_string();
+        pay2.post(
+            &format!("/payroll/rule-sets/{id}/approve"),
+            json!({"source": "Texte de test", "verified_on": "2026-01-02"}),
+        )
+        .await;
+        id
+    };
+    let bare = approved_rule_set("sans heures sup", None).await;
+    let configured = approved_rule_set(
+        "avec heures sup",
+        Some(json!({"tiers": [{"code": "T1", "label": "Palier 1", "multiplier": "1.5"}], "monthly_hours_divisor": "100"})),
+    )
+    .await;
+    let (_, period) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 5}))
+        .await;
+
+    // Saisie d'heures : le créateur ne peut pas approuver (quatre yeux), l'annulation exige un motif.
+    let (st, ot) = pay1
+        .post(
+            &format!("/employees/{emp}/overtime"),
+            json!({"year": 2026, "month": 5, "tier": "T1", "hours": "10", "note": "chantier"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ot}");
+    let ot_id = ot["id"].as_str().unwrap().to_string();
+    assert_eq!(ot["status"], "pending");
+    let (st, _) = pay1
+        .post(&format!("/payroll/overtime/{ot_id}/approve"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = pay1
+        .post(
+            &format!("/employees/{emp}/overtime"),
+            json!({"year": 2026, "month": 5, "tier": "T1", "hours": "0"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Une approbation par une seconde personne rend la saisie utilisable.
+    let (st, _) = pay2
+        .post(&format!("/payroll/overtime/{ot_id}/approve"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Règles sans paliers : le calcul refuse les heures (rien n'est supposé).
+    let (st, r) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": period["id"], "rule_set_id": bare}),
+        )
+        .await;
+    assert!(!st.is_success(), "{st} {r}");
+
+    // Règles paramétrées : 1 000 / 100 h = 10 par heure ; 10 h × 1,5 = 150.
+    let (st, run) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": period["id"], "rule_set_id": configured}),
+        )
+        .await;
+    assert!(
+        st == StatusCode::CREATED || st == StatusCode::OK,
+        "{st} {run}"
+    );
+    let line = run["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["employee_id"] == emp)
+        .unwrap();
+    assert_eq!(line["gross"], "1150.00");
+
+    // La validation applique la saisie ; elle devient définitive.
+    let run_id = run["run"]["id"].as_str().unwrap();
+    let (st, v) = pay1
+        .post(&format!("/payroll/runs/{run_id}/validate"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (status, applied): (String, Option<uuid::Uuid>) =
+        sqlx::query_as("SELECT status, applied_run_id FROM payroll_overtime WHERE id = $1::uuid")
+            .bind(&ot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "applied");
+    assert!(applied.is_some());
+    let (st, _) = pay1
+        .post(
+            &format!("/payroll/overtime/{ot_id}/cancel"),
+            json!({"reason": "erreur de saisie"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // Mois validé : plus de nouvelle saisie.
+    let (st, _) = pay1
+        .post(
+            &format!("/employees/{emp}/overtime"),
+            json!({"year": 2026, "month": 5, "tier": "T1", "hours": "2"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn loans_follow_a_schedule_are_approved_by_a_second_person_and_respect_the_configured_cap(
+    pool: PgPool,
+) {
+    let (mut hr, mut pay1, mut pay2, _e1, _e2) = payroll_setup(&pool).await;
+    let (st, e) = hr
+        .post("/employees", json!({"matricule": "LN-1", "first_name": "Lina", "last_name": "Test", "hire_date": "2026-01-01"}))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{e}");
+    let emp = e["id"].as_str().unwrap().to_string();
+    pay1.post(
+        &format!("/employees/{emp}/compensation"),
+        json!({"base_salary": "1000.00", "effective_from": "2026-01-01"}),
+    )
+    .await;
+
+    let mut approved_rule_set = async |name: &str, cap: Option<&str>| -> String {
+        let mut p = rules();
+        if let Some(c) = cap {
+            p["loans"] = json!({"max_share_of_net": c});
+        }
+        let (st, rs) = pay1
+            .post(
+                "/payroll/rule-sets",
+                json!({"country": "CD", "name": name, "effective_from": "2026-01-01", "params": p}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{rs}");
+        let id = rs["id"].as_str().unwrap().to_string();
+        pay2.post(
+            &format!("/payroll/rule-sets/{id}/approve"),
+            json!({"source": "Texte de test", "verified_on": "2026-01-02"}),
+        )
+        .await;
+        id
+    };
+    let no_cap = approved_rule_set("sans limite", None).await;
+    let capped = approved_rule_set("limite 10 %", Some("0.1")).await;
+    let (_, may) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 5}))
+        .await;
+
+    // Échéancier : 500 par échéances de 200 → 200, 200, 100 à partir de mai.
+    let (st, loan) = pay1
+        .post(
+            &format!("/employees/{emp}/loans"),
+            json!({"kind": "advance", "label": "Avance", "principal": "500", "installment_amount": "200", "first_year": 2026, "first_month": 5}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{loan}");
+    assert_eq!(loan["installments"], 3);
+    let loan_id = loan["id"].as_str().unwrap().to_string();
+    let (_, sched) = pay1
+        .get(&format!("/payroll/loans/{loan_id}/installments"))
+        .await;
+    let amounts: Vec<String> = sched
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["amount"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(amounts, ["200.00", "200.00", "100.00"]);
+    assert_eq!(sched[2]["month"], 7);
+
+    // Quatre yeux ; une demande en attente bloque aussi la validation d'une paie qui ne l'inclut pas.
+    let (st, _) = pay1
+        .post(&format!("/payroll/loans/{loan_id}/approve"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, r) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": may["id"], "rule_set_id": no_cap}),
+        )
+        .await;
+    assert!(
+        st == StatusCode::CREATED || st == StatusCode::OK,
+        "{st} {r}"
+    );
+    let run_id = r["run"]["id"].as_str().unwrap().to_string();
+    let (st, _) = pay1
+        .post(&format!("/payroll/runs/{run_id}/validate"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _) = pay2
+        .post(&format!("/payroll/loans/{loan_id}/approve"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Recalcul après approbation : retenue de 200 incluse, puis appliquée à la validation.
+    let (st, r) = pay1
+        .post(&format!("/payroll/runs/{run_id}/recalculate"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    // La retenue est tracée dans l'entrée du bulletin et réduit le net d'autant (brut − net = cotisations + impôt + 200).
+    let (lines,): (serde_json::Value,) = sqlx::query_as("SELECT result->'lines' FROM payroll_items WHERE employee_id = $1::uuid ORDER BY created_at DESC LIMIT 1")
+        .bind(&emp)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let loan_line = lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["code"].as_str().is_some_and(|c| c.starts_with("LOAN_")))
+        .unwrap();
+    assert_eq!(loan_line["amount"], "200.00");
+    let run_id = r["run"]["id"].as_str().unwrap().to_string();
+    let (st, v) = pay1
+        .post(&format!("/payroll/runs/{run_id}/validate"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Limite configurée à 10 % : la retenue de juin (200 sur 1 000) est refusée au calcul.
+    let (_, june) = pay1
+        .post("/payroll/periods", json!({"year": 2026, "month": 6}))
+        .await;
+    let (st, r) = pay1
+        .post(
+            "/payroll/runs",
+            json!({"period_id": june["id"], "rule_set_id": capped}),
+        )
+        .await;
+    assert!(!st.is_success(), "{st} {r}");
+    let (_, list) = pay1.get("/payroll/loans").await;
+    assert_eq!(list[0]["repaid"], "200.00");
+    assert_eq!(list[0]["remaining"], "300.00");
+
+    // Annulation : les échéances restantes sont annulées, l'historique reste.
+    let (st, c) = pay1
+        .post(
+            &format!("/payroll/loans/{loan_id}/cancel"),
+            json!({"reason": "remboursé en une fois"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c["remaining"], "0");
+    assert_eq!(c["repaid"], "200.00");
+    // Mois validé : pas de nouvel échéancier commençant ce mois.
+    let (st, _) = pay1
+        .post(
+            &format!("/employees/{emp}/loans"),
+            json!({"kind": "loan", "label": "Prêt", "principal": "100", "installment_amount": "50", "first_year": 2026, "first_month": 5}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+/// Même prérequis que ci-dessus. Une pièce stockée en base est migrée vers le bucket, vérifiée, puis lisible ;
+/// une pièce dont l'empreinte ne correspond plus n'est pas basculée.
+#[sqlx::test(migrations = "../../migrations")]
+async fn existing_documents_can_be_migrated_to_object_storage(pool: PgPool) {
+    let Ok(endpoint) = std::env::var("S3_TEST_ENDPOINT") else {
+        eprintln!("S3_TEST_ENDPOINT absent : test ignoré");
+        return;
+    };
+    let s3 = mysuite_app::blob::S3Config {
+        endpoint,
+        bucket: std::env::var("S3_TEST_BUCKET").unwrap(),
+        region: "us-east-1".into(),
+        access_key: std::env::var("S3_TEST_ACCESS_KEY").unwrap(),
+        secret_key: std::env::var("S3_TEST_SECRET_KEY").unwrap(),
+        path_style: true,
+    };
+    let (hr_db, _p1, _p2, e1, _e2) = payroll_setup(&pool).await;
+    let pdf = b"%PDF-1.4\nancienne piece en base\n".to_vec();
+    let (st, body) = raw_send(
+        &hr_db,
+        "POST",
+        &format!("/employees/{e1}/documents?name=ancien&kind=identity"),
+        pdf.clone(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let did = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let store = mysuite_app::blob::BlobStore::new(&s3).unwrap();
+
+    assert_eq!(
+        mysuite_app::documents::migrate_to_object_storage(&pool, &store, true)
+            .await
+            .unwrap(),
+        (1, 0)
+    );
+    let (inline,): (bool,) =
+        sqlx::query_as("SELECT content IS NOT NULL FROM employee_documents WHERE id = $1::uuid")
+            .bind(&did)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(inline, "le simulacre n'écrit rien");
+
+    assert_eq!(
+        mysuite_app::documents::migrate_to_object_storage(&pool, &store, false)
+            .await
+            .unwrap(),
+        (1, 0)
+    );
+    // Reprenable : plus rien à migrer.
+    assert_eq!(
+        mysuite_app::documents::migrate_to_object_storage(&pool, &store, false)
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+    let mut cfg = Config::for_tests();
+    cfg.s3 = Some(s3);
+    let hr = Client {
+        app: build_router(AppState::new(pool.clone(), cfg)),
+        cookie: hr_db.cookie.clone(),
+    };
+    let (st, bytes) = raw_send(&hr, "GET", &format!("/documents/{did}/download"), vec![]).await;
+    assert_eq!((st, bytes), (StatusCode::OK, pdf));
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM audit_logs WHERE action = 'document.migrate_storage'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn expense_claims_follow_the_configured_categories_and_the_approval_circuit(pool: PgPool) {
+    make_tenant(&pool, "golf", "hr@golf.test").await;
+    let mut hr = Client::new(&pool);
+    hr.login("hr@golf.test").await;
+    let boss = make_employee(&mut hr, "B-1", "Boss", None).await;
+    let emp = make_employee(&mut hr, "E-1", "Eva", Some(&boss)).await;
+    let other = make_employee(&mut hr, "E-2", "Otto", None).await;
+    make_user(&mut hr, "boss@golf.test", "manager", Some(&boss)).await;
+    make_user(&mut hr, "eva@golf.test", "employee", Some(&emp)).await;
+    make_user(&mut hr, "otto@golf.test", "employee", Some(&other)).await;
+    make_user(&mut hr, "pay@golf.test", "payroll_manager", None).await;
+    let (mut boss_c, mut eva, mut otto, mut pay) = (
+        Client::new(&pool),
+        Client::new(&pool),
+        Client::new(&pool),
+        Client::new(&pool),
+    );
+    boss_c.login("boss@golf.test").await;
+    eva.login("eva@golf.test").await;
+    otto.login("otto@golf.test").await;
+    pay.login("pay@golf.test").await;
+
+    // Catégories : réservées à RH/paie ; plafond et justificatif définis par la société, rien par défaut.
+    let (st, _) = eva
+        .post(
+            "/expenses/categories",
+            json!({"code": "TAXI", "label": "Taxi"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, taxi) = hr
+        .post(
+            "/expenses/categories",
+            json!({"code": "taxi", "label": "Taxi", "max_amount": "50", "receipt_required": true}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{taxi}");
+    assert_eq!(taxi["code"], "TAXI");
+    let (_, meal) = hr
+        .post(
+            "/expenses/categories",
+            json!({"code": "MEAL", "label": "Repas"}),
+        )
+        .await;
+    let (taxi_id, meal_id) = (taxi["id"].as_str().unwrap(), meal["id"].as_str().unwrap());
+
+    let line = |cat: &str, amount: &str, receipt: Option<&str>| json!({"spent_on": "2026-01-10", "category_id": cat, "description": "course", "amount": amount, "receipt_ref": receipt});
+    // Plafond, justificatif obligatoire, devise et futur sont contrôlés.
+    for (lines, why) in [
+        (vec![line(taxi_id, "60", Some("R1"))], "plafond"),
+        (vec![line(taxi_id, "20", None)], "justificatif"),
+        (vec![], "aucune ligne"),
+    ] {
+        let (st, _) = eva
+            .post(
+                "/expenses/claims",
+                json!({"title": "Mission", "currency": "USD", "lines": lines}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    }
+    let (st, _) = eva
+        .post(
+            "/expenses/claims",
+            json!({"title": "Mission", "currency": "usd1", "lines": [line(meal_id, "10", None)]}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, c) = eva
+        .post(
+            "/expenses/claims",
+            json!({"title": "Mission", "currency": "usd", "lines": [line(taxi_id, "20.50", Some("R1")), line(meal_id, "30", None)]}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{c}");
+    assert_eq!(c["claim"]["total"], "50.50");
+    assert_eq!(c["claim"]["currency"], "USD");
+    assert_eq!(c["lines"].as_array().unwrap().len(), 2);
+    let id = c["claim"]["id"].as_str().unwrap().to_string();
+
+    // Cloisonnement : un autre employé ne voit pas la note ; le responsable direct oui ; pas d'auto-approbation.
+    assert_eq!(
+        otto.get(&format!("/expenses/claims/{id}")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        boss_c.get(&format!("/expenses/claims/{id}")).await.0,
+        StatusCode::OK
+    );
+    let (_, mine) = otto.get("/expenses/claims").await;
+    assert!(mine.as_array().unwrap().is_empty());
+    let (_, team) = boss_c.get("/expenses/claims?scope=team").await;
+    assert_eq!(team.as_array().unwrap().len(), 1);
+    assert_eq!(
+        otto.get("/expenses/claims?scope=all").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        eva.post(
+            &format!("/expenses/claims/{id}/decision"),
+            json!({"approve": true})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        otto.post(
+            &format!("/expenses/claims/{id}/decision"),
+            json!({"approve": true})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // Un refus doit être motivé ; remboursement impossible avant approbation.
+    assert_eq!(
+        boss_c
+            .post(
+                &format!("/expenses/claims/{id}/decision"),
+                json!({"approve": false})
+            )
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        pay.post(
+            &format!("/expenses/claims/{id}/pay"),
+            json!({"reference": "VIR-1"})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    let (st, d) = boss_c
+        .post(
+            &format!("/expenses/claims/{id}/decision"),
+            json!({"approve": true}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    assert_eq!(d["status"], "approved");
+    // Décision unique ; l'annulation n'est plus possible ; seul le rôle paie rembourse.
+    assert_eq!(
+        boss_c
+            .post(
+                &format!("/expenses/claims/{id}/decision"),
+                json!({"approve": false, "comment": "non"})
+            )
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        eva.post(&format!("/expenses/claims/{id}/cancel"), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        boss_c
+            .post(
+                &format!("/expenses/claims/{id}/pay"),
+                json!({"reference": "VIR-1"})
+            )
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, p) = pay
+        .post(
+            &format!("/expenses/claims/{id}/pay"),
+            json!({"reference": "VIR-1"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["status"], "paid");
+    assert_eq!(p["payment_reference"], "VIR-1");
+
+    // Annulation par l'employé tant que la note est en attente ; lignes immuables côté base.
+    let (_, c2) = eva
+        .post(
+            "/expenses/claims",
+            json!({"title": "Repas", "currency": "USD", "lines": [line(meal_id, "12", None)]}),
+        )
+        .await;
+    let id2 = c2["claim"]["id"].as_str().unwrap();
+    assert_eq!(
+        otto.post(&format!("/expenses/claims/{id2}/cancel"), json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        eva.post(&format!("/expenses/claims/{id2}/cancel"), json!({}))
+            .await
+            .1["status"],
+        "cancelled"
+    );
+    assert!(
+        sqlx::query("UPDATE expense_lines SET amount = 1")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM expense_claims")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn metrics_expose_route_templates_only_and_honour_the_optional_token(pool: PgPool) {
+    make_tenant(&pool, "hotel", "hr@hotel.test").await;
+    let mut hr = Client::new(&pool);
+    hr.login("hr@hotel.test").await;
+    let id = make_employee(&mut hr, "M-1", "Mia", None).await;
+    assert_eq!(hr.get(&format!("/employees/{id}")).await.0, StatusCode::OK);
+    let (st, body) = scrape(&hr.app, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("mysuite_build_info{version="), "{text}");
+    assert!(text.contains("mysuite_db_pool_connections{state=\"open\"}"));
+    // Modèle de route, jamais l'identifiant réel ni aucune donnée personnelle.
+    assert!(text.contains("route=\"/api/v1/employees/{id}\""), "{text}");
+    assert!(!text.contains(&id), "l'identifiant ne doit pas apparaître");
+    assert!(!text.contains("hr@hotel.test"));
+    assert!(
+        text.contains(
+            "mysuite_http_request_duration_seconds_count{route=\"/api/v1/employees/{id}\"}"
+        )
+    );
+
+    // Avec un jeton configuré : refusé sans lui, accepté avec.
+    let mut cfg = Config::for_tests();
+    cfg.metrics_token = Some("s3cret".into());
+    let guarded = Client {
+        app: build_router(AppState::new(pool.clone(), cfg)),
+        cookie: None,
+    };
+    assert_eq!(scrape(&guarded.app, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        scrape(&guarded.app, Some("Bearer s3cret")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        scrape(&guarded.app, Some("Bearer autre")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+async fn scrape(app: &axum::Router, auth: Option<&str>) -> (StatusCode, Vec<u8>) {
+    let mut req = Request::builder().method("GET").uri("/metrics");
+    if let Some(a) = auth {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let st = resp.status();
+    (
+        st,
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn recruitment_pipeline_hiring_creates_the_employee_and_candidates_can_be_anonymized(
+    pool: PgPool,
+) {
+    make_tenant(&pool, "india", "hr@india.test").await;
+    make_tenant(&pool, "juliet", "hr@juliet.test").await;
+    let mut hr = Client::new(&pool);
+    hr.login("hr@india.test").await;
+    let mut other = Client::new(&pool);
+    other.login("hr@juliet.test").await;
+    let boss = make_employee(&mut hr, "B-1", "Boss", None).await;
+    make_user(&mut hr, "boss@india.test", "manager", Some(&boss)).await;
+    make_user(&mut hr, "aud@india.test", "auditor", None).await;
+    let (mut boss_c, mut aud) = (Client::new(&pool), Client::new(&pool));
+    boss_c.login("boss@india.test").await;
+    aud.login("aud@india.test").await;
+
+    // Données de candidats : réservées aux RH.
+    assert_eq!(
+        boss_c.get("/recruitment/openings").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        aud.get("/recruitment/openings").await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Parcours par défaut créé au premier usage, modifiable.
+    let (st, stages) = hr.get("/recruitment/stages").await;
+    assert_eq!(st, StatusCode::OK);
+    let stage = |code: &str| {
+        stages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["code"] == code)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (interview, hired, rejected) = (stage("INTERVIEW"), stage("HIRED"), stage("REJECTED"));
+
+    // Poste : brouillon → ouvert ; pas de candidature tant qu'il n'est pas ouvert.
+    let (st, op) = hr
+        .post(
+            "/recruitment/openings",
+            json!({"title": "Comptable", "headcount": 2}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{op}");
+    let oid = op["id"].as_str().unwrap().to_string();
+    let cand = json!({"first_name": "Chantal", "last_name": "Kasongo", "email": "Chantal@Example.test", "phone": "+243000", "source": "LinkedIn"});
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/openings/{oid}/applications"),
+            cand.clone()
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/openings/{oid}/status"),
+            json!({"status": "closed"})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/openings/{oid}/status"),
+            json!({"status": "open"})
+        )
+        .await
+        .1["status"],
+        "open"
+    );
+
+    let (st, app) = hr
+        .post(
+            &format!("/recruitment/openings/{oid}/applications"),
+            cand.clone(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{app}");
+    assert_eq!(app["stage_code"], "NEW");
+    assert_eq!(app["email"], "chantal@example.test");
+    let aid = app["id"].as_str().unwrap().to_string();
+    // Doublon (même poste, même courriel) refusé ; isolation entre sociétés.
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/openings/{oid}/applications"),
+            cand.clone()
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        other
+            .get(&format!("/recruitment/applications/{aid}"))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        other
+            .post(
+                &format!("/recruitment/applications/{aid}/move"),
+                json!({"stage_id": interview})
+            )
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Étapes : entretien, évaluation, refus motivé obligatoire, embauche via l'action dédiée seulement.
+    let (st, m) = hr
+        .post(
+            &format!("/recruitment/applications/{aid}/move"),
+            json!({"stage_id": interview, "note": "1er entretien"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m}");
+    assert_eq!(m["stage_code"], "INTERVIEW");
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/applications/{aid}/evaluations"),
+            json!({"rating": 6})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/applications/{aid}/evaluations"),
+            json!({"rating": 4, "comment": "solide"})
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/applications/{aid}/move"),
+            json!({"stage_id": rejected})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/applications/{aid}/move"),
+            json!({"stage_id": hired})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (_, d) = hr.get(&format!("/recruitment/applications/{aid}")).await;
+    assert_eq!(d["events"].as_array().unwrap().len(), 2);
+    assert_eq!(d["application"]["average_rating"], 4.0);
+
+    // Anonymisation impossible tant que la candidature est en cours.
+    let cid = d["application"]["candidate_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/candidates/{cid}/anonymize"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    // Embauche : type de contrat choisi, matricule unique ; la fiche employé est créée.
+    let body = json!({"matricule": "B-1", "hire_date": "2026-02-01", "contract_type": "cdi"});
+    assert_eq!(
+        hr.post(&format!("/recruitment/applications/{aid}/hire"), body)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/applications/{aid}/hire"),
+            json!({"matricule": "C-9", "hire_date": "2026-02-01", "contract_type": "libre"})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (st, h) = hr
+        .post(
+            &format!("/recruitment/applications/{aid}/hire"),
+            json!({"matricule": "C-9", "hire_date": "2026-02-01", "contract_type": "cdi"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{h}");
+    assert_eq!(h["stage_code"], "HIRED");
+    let emp = h["hired_employee_id"].as_str().unwrap().to_string();
+    let (_, e) = hr.get(&format!("/employees/{emp}")).await;
+    assert_eq!(
+        (
+            e["first_name"].as_str(),
+            e["matricule"].as_str(),
+            e["contract_type"].as_str()
+        ),
+        (Some("Chantal"), Some("C-9"), Some("cdi"))
+    );
+    // Figée après embauche.
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/applications/{aid}/move"),
+            json!({"stage_id": interview})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/applications/{aid}/hire"),
+            json!({"matricule": "C-10", "hire_date": "2026-02-01", "contract_type": "cdi"})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (_, ops) = hr.get("/recruitment/openings").await;
+    assert_eq!(
+        (ops[0]["applications"].as_i64(), ops[0]["hired"].as_i64()),
+        (Some(1), Some(1))
+    );
+
+    // Second candidat refusé (motivé) puis anonymisé : données personnelles et textes libres effacés.
+    let (_, a2) = hr
+        .post(
+            &format!("/recruitment/openings/{oid}/applications"),
+            json!({"first_name": "Paul", "last_name": "Mbuyi", "email": "paul@example.test"}),
+        )
+        .await;
+    let a2id = a2["id"].as_str().unwrap().to_string();
+    let c2 = a2["candidate_id"].as_str().unwrap().to_string();
+    hr.post(
+        &format!("/recruitment/applications/{a2id}/evaluations"),
+        json!({"rating": 2, "comment": "Paul est en retard"}),
+    )
+    .await;
+    let (st, r) = hr
+        .post(
+            &format!("/recruitment/applications/{a2id}/move"),
+            json!({"stage_id": rejected, "note": "Paul ne convient pas"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/candidates/{c2}/anonymize"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, d2) = hr.get(&format!("/recruitment/applications/{a2id}")).await;
+    assert_eq!(
+        (
+            d2["application"]["first_name"].as_str(),
+            d2["application"]["anonymized"].as_bool()
+        ),
+        (Some("Anonymisé"), Some(true))
+    );
+    assert!(d2["application"]["email"].is_null());
+    let dump = d2.to_string();
+    assert!(!dump.contains("Paul") && !dump.contains("retard"), "{dump}");
+    assert_eq!(d2["evaluations"][0]["rating"], 2);
+    assert_eq!(
+        hr.post(
+            &format!("/recruitment/candidates/{c2}/anonymize"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    // Garde-fous base de données.
+    assert!(
+        sqlx::query("DELETE FROM candidates")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE application_evaluations SET rating = 5")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn notifications_reach_the_right_people_without_sensitive_content_and_stay_private(
+    pool: PgPool,
+) {
+    make_tenant(&pool, "kilo", "hr@kilo.test").await;
+    let mut hr = Client::new(&pool);
+    hr.login("hr@kilo.test").await;
+    let boss = make_employee(&mut hr, "B-1", "Boss", None).await;
+    let emp = make_employee(&mut hr, "E-1", "Eva", Some(&boss)).await;
+    make_user(&mut hr, "boss@kilo.test", "manager", Some(&boss)).await;
+    make_user(&mut hr, "eva@kilo.test", "employee", Some(&emp)).await;
+    make_user(&mut hr, "pay@kilo.test", "payroll_manager", None).await;
+    let (mut boss_c, mut eva, mut pay) =
+        (Client::new(&pool), Client::new(&pool), Client::new(&pool));
+    boss_c.login("boss@kilo.test").await;
+    eva.login("eva@kilo.test").await;
+    pay.login("pay@kilo.test").await;
+    let (_, cat) = hr
+        .post(
+            "/expenses/categories",
+            json!({"code": "MEAL", "label": "Repas"}),
+        )
+        .await;
+
+    let (st, c) = eva
+        .post(
+            "/expenses/claims",
+            json!({"title": "Mission secrète", "currency": "USD", "lines": [{"spent_on": "2026-01-10", "category_id": cat["id"], "description": "repas", "amount": "777.77"}]}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{c}");
+    let id = c["claim"]["id"].as_str().unwrap();
+
+    // Responsable et RH notifiés ; l'auteur non ; contenu générique (ni montant ni titre de la note).
+    let (_, nb) = boss_c.get("/notifications?unread=true").await;
+    assert_eq!(nb.as_array().unwrap().len(), 1);
+    assert_eq!(nb[0]["title"], "Note de frais à décider");
+    assert_eq!(nb[0]["link"], "/expenses");
+    let dump = nb.to_string();
+    assert!(!dump.contains("777") && !dump.contains("secrète"), "{dump}");
+    assert_eq!(boss_c.get("/notifications/count").await.1["unread"], 1);
+    assert!(
+        eva.get("/notifications")
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        pay.get("/notifications")
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Décision : l'employé est informé, la paie est invitée à rembourser.
+    boss_c
+        .post(
+            &format!("/expenses/claims/{id}/decision"),
+            json!({"approve": true}),
+        )
+        .await;
+    let (_, ne) = eva.get("/notifications").await;
+    assert_eq!(ne[0]["title"], "Note de frais approuvée");
+    let (_, np) = pay.get("/notifications").await;
+    assert_eq!(np[0]["title"], "Note de frais à rembourser");
+
+    // Lecture : seulement les siennes ; une notification d'autrui est introuvable.
+    let nid = nb[0]["id"].as_str().unwrap();
+    assert_eq!(
+        eva.post(&format!("/notifications/{nid}/read"), json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        boss_c
+            .post(&format!("/notifications/{nid}/read"), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(boss_c.get("/notifications/count").await.1["unread"], 0);
+    assert_eq!(eva.get("/notifications/count").await.1["unread"], 1);
+    assert_eq!(
+        eva.post("/notifications/read-all", json!({})).await.1["marked"],
+        1
+    );
+    assert_eq!(eva.get("/notifications/count").await.1["unread"], 0);
+
+    // Saisie de paie : l'autre personne habilitée est invitée à approuver (pas l'auteur).
+    hr.post(
+        &format!("/employees/{emp}/compensation"),
+        json!({"base_salary": "100.00", "effective_from": "2026-01-01"}),
+    )
+    .await;
+    pay.post(
+        &format!("/employees/{emp}/overtime"),
+        json!({"year": 2026, "month": 5, "tier": "T1", "hours": "2"}),
+    )
+    .await;
+    let (_, nh) = hr.get("/notifications?unread=true").await;
+    assert!(
+        nh.as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["title"] == "Heures supplémentaires à approuver"),
+        "{nh}"
+    );
+    assert!(
+        pay.get("/notifications?unread=true")
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["title"] != "Heures supplémentaires à approuver")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn notification_email_preference_is_per_user_and_off_by_default(pool: PgPool) {
+    make_tenant(&pool, "kilo", "hr@kilo.test").await;
+    let mut hr = Client::new(&pool);
+    hr.login("hr@kilo.test").await;
+    let (st, p) = hr.get("/notifications/preferences").await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["email_enabled"], false);
+    // Sans SMTP dans les tests, la fonction n'est pas disponible mais la préférence s'enregistre.
+    assert_eq!(p["email_available"], false);
+    let (st, p) = hr
+        .put("/notifications/preferences", json!({"email_enabled": true}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["email_enabled"], true);
+    assert_eq!(
+        hr.get("/notifications/preferences").await.1["email_enabled"],
+        true
+    );
+
+    // Autre société : préférence indépendante.
+    make_tenant(&pool, "other", "hr@other.test").await;
+    let mut o = Client::new(&pool);
+    o.login("hr@other.test").await;
+    assert_eq!(
+        o.get("/notifications/preferences").await.1["email_enabled"],
+        false
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn training_cycle_capacity_validity_and_isolation(pool: PgPool) {
+    make_tenant(&pool, "kilo", "hr@kilo.test").await;
+    let mut hr = Client::new(&pool);
+    hr.login("hr@kilo.test").await;
+    let boss = make_employee(&mut hr, "B-1", "Boss", None).await;
+    let eva = make_employee(&mut hr, "E-1", "Eva", Some(&boss)).await;
+    let max = make_employee(&mut hr, "E-2", "Max", Some(&boss)).await;
+    make_user(&mut hr, "boss@kilo.test", "manager", Some(&boss)).await;
+    make_user(&mut hr, "eva@kilo.test", "employee", Some(&eva)).await;
+    let (mut boss_c, mut eva_c) = (Client::new(&pool), Client::new(&pool));
+    boss_c.login("boss@kilo.test").await;
+    eva_c.login("eva@kilo.test").await;
+
+    // Catalogue : gestion réservée.
+    let course_body = json!({"code": "sec-01", "title": "Sécurité", "validity_months": 12, "duration_hours": "7"});
+    assert_eq!(
+        eva_c.post("/training/courses", course_body.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, course) = hr.post("/training/courses", course_body.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{course}");
+    assert_eq!(course["code"], "SEC-01");
+    assert_eq!(
+        hr.post("/training/courses", course_body).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        hr.post(
+            "/training/courses",
+            json!({"code": "X", "title": "t", "validity_months": 0})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (st, sess) = hr
+        .post(
+            "/training/sessions",
+            json!({"course_id": course["id"], "starts_on": "2099-01-10", "ends_on": "2099-01-12", "capacity": 1}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["id"].as_str().unwrap();
+    // Un employé voit le catalogue mais pas les inscriptions des autres.
+    assert_eq!(
+        eva_c
+            .get("/training/courses")
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        eva_c.get("/training/enrollments?scope=all").await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Demande, doublon, notification du responsable.
+    let (st, en) = eva_c
+        .post("/training/enrollments", json!({"session_id": sid}))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{en}");
+    assert_eq!(en["status"], "requested");
+    let eid = en["id"].as_str().unwrap();
+    assert_eq!(
+        eva_c
+            .post("/training/enrollments", json!({"session_id": sid}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    // Inscrire quelqu'un d'autre : réservé à la gestion.
+    assert_eq!(
+        eva_c
+            .post(
+                "/training/enrollments",
+                json!({"session_id": sid, "employee_id": max})
+            )
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, nb) = boss_c.get("/notifications?unread=true").await;
+    assert!(
+        nb.to_string().contains("Demande de formation à décider"),
+        "{nb}"
+    );
+
+    // Décision : pas par soi-même ; capacité 1.
+    assert_eq!(
+        eva_c
+            .post(
+                &format!("/training/enrollments/{eid}/decide"),
+                json!({"approve": true})
+            )
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        boss_c
+            .post(
+                &format!("/training/enrollments/{eid}/decide"),
+                json!({"approve": false})
+            )
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "refus sans motif"
+    );
+    let (st, d) = boss_c
+        .post(
+            &format!("/training/enrollments/{eid}/decide"),
+            json!({"approve": true}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    assert_eq!(d["status"], "approved");
+    let (_, mine) = eva_c.get("/training/enrollments").await;
+    assert_eq!(mine[0]["status"], "approved");
+    assert!(
+        eva_c
+            .get("/notifications?unread=true")
+            .await
+            .1
+            .to_string()
+            .contains("approuvée")
+    );
+    let (st, en2) = hr
+        .post(
+            "/training/enrollments",
+            json!({"session_id": sid, "employee_id": max}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{en2}");
+    let e2 = en2["id"].as_str().unwrap();
+    assert_eq!(
+        boss_c
+            .post(
+                &format!("/training/enrollments/{e2}/decide"),
+                json!({"approve": true})
+            )
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "session complète"
+    );
+
+    // Résultat : pas avant le début de la session, puis échéance = fin + validité.
+    assert_eq!(
+        hr.post(
+            &format!("/training/enrollments/{eid}/outcome"),
+            json!({"attended": true})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    sqlx::query("UPDATE training_sessions SET starts_on = '2026-01-10', ends_on = '2026-01-12' WHERE id = $1::uuid")
+        .bind(sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        eva_c
+            .post(
+                &format!("/training/enrollments/{eid}/outcome"),
+                json!({"attended": true})
+            )
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, o) = hr
+        .post(
+            &format!("/training/enrollments/{eid}/outcome"),
+            json!({"attended": true}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{o}");
+    assert_eq!(o["status"], "attended");
+    assert_eq!(o["completed_on"], "2026-01-12");
+    assert_eq!(o["valid_until"], "2027-01-12");
+    assert_eq!(
+        hr.post(
+            &format!("/training/enrollments/{eid}/outcome"),
+            json!({"attended": false})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        hr.post(&format!("/training/sessions/{sid}/cancel"), json!({}))
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "résultats enregistrés"
+    );
+    let (_, exp) = hr
+        .get("/training/enrollments?scope=all&expiring_days=3650")
+        .await;
+    assert_eq!(exp.as_array().unwrap().len(), 1);
+    let (_, none) = hr
+        .get("/training/enrollments?scope=all&expiring_days=0")
+        .await;
+    assert!(none.as_array().is_some_and(|a| a.len() <= 1));
+
+    // Pas de suppression en base (historique).
+    assert!(
+        sqlx::query("DELETE FROM training_enrollments")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    // Autre société : rien de visible, et impossible d'agir sur l'inscription d'autrui.
+    make_tenant(&pool, "other", "hr@other.test").await;
+    let mut o = Client::new(&pool);
+    o.login("hr@other.test").await;
+    assert!(
+        o.get("/training/courses")
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        o.post(
+            &format!("/training/enrollments/{e2}/decide"),
+            json!({"approve": true})
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        o.post(&format!("/training/enrollments/{e2}/cancel"), json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}

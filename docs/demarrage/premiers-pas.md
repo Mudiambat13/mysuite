@@ -25,6 +25,6 @@ Après `seed-demo` (mot de passe `Demo-Passw0rd-2026`, **jamais en production**)
 7. **Pointage** : régler fuseau et tolérances, déclarer les badgeuses ([guide](../guide/pointage.md)).
 8. **Paie** : saisir un jeu de règles avec sa source officielle, le faire approuver par une seconde personne, puis préparer une première paie en simulation ([guide](../guide/paie.md)).
 
-## Multi-sociétés
+## Plusieurs sociétés
 
 Un utilisateur peut appartenir à plusieurs sociétés. La première est choisie à la connexion ; le changement de société se fait depuis le sélecteur de l'en-tête, visible dès qu'il y a plusieurs sociétés. Les données d'une société ne sont jamais visibles depuis une autre.

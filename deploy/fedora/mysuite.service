@@ -1,0 +1,19 @@
+# Démarre MySuite au boot (Fedora Server, Podman en root). Installation :
+#   sudo install -m 644 deploy/fedora/mysuite.service /etc/systemd/system/mysuite.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mysuite
+# Adapter WorkingDirectory au dossier du projet (là où se trouvent docker-compose.yml et .env).
+[Unit]
+Description=MySuite (podman compose)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/mysuite
+ExecStart=/usr/bin/podman compose up -d
+ExecStop=/usr/bin/podman compose stop
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

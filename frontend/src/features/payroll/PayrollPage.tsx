@@ -263,14 +263,25 @@ export default function PayrollPage() {
         title="Paie"
         subtitle="Périodes, calculs, validation et clôture"
         actions={
-          can('compensation_read') ? (
-            <Link
-              to="/payroll/smig"
-              className="rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              Grille SMIG et conformité
-            </Link>
-          ) : undefined
+          <div className="flex flex-wrap gap-2">
+            {[
+              ['/payroll/back-pays', 'Rappels de salaire', can('payroll_read')],
+              ['/payroll/overtime', 'Heures supplémentaires', can('payroll_read')],
+              ['/payroll/loans', 'Avances et prêts', can('payroll_read')],
+              ['/payroll/payment-templates', 'Modèles de paiement', can('compensation_read')],
+              ['/payroll/smig', 'Grille SMIG et conformité', can('compensation_read')],
+            ]
+              .filter(([, , ok]) => ok)
+              .map(([to, label]) => (
+                <Link
+                  key={to as string}
+                  to={to as string}
+                  className="rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                >
+                  {label as string}
+                </Link>
+              ))}
+          </div>
         }
       />
       <div className="space-y-6">

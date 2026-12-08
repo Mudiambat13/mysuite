@@ -1,0 +1,7 @@
+[Unit]
+Description=Sauvegarde de la base MySuite
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/mysuite
+ExecStart=/opt/mysuite/deploy/fedora/backup.sh

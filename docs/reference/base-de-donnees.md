@@ -16,6 +16,16 @@ PostgreSQL 16. Migrations SQLx dans `backend/migrations`, appliquées dans l'ord
 | `0011_contract_templates` | `contract_templates` (modèles de contrat par société) |
 | `0012_employee_documents` | `employee_documents` (pièces en `bytea`, métadonnées conservées après suppression) |
 | `0013_mfa_policy` | `tenants.mfa_required` (MFA obligatoire par société) |
+| `0014_payment_details` | `employee_payment_details` (banque / mobile money / espèces, historisé) |
+| `0024_training` | `training_courses`, `training_sessions`, `training_enrollments` (jamais supprimés, statuts finaux protégés par trigger, échéance de validité figée) |
+| `0023_notification_preferences` | `notification_preferences` (courriel par utilisateur et société, désactivé par défaut) |
+| `0022_notifications` | `notifications` (une ligne par destinataire et événement, contenu générique) |
+| `0021_recruitment` | `recruitment_stages`, `job_openings`, `candidates`, `applications`, `application_events`, `application_evaluations` (historique en ajout seul, candidats jamais supprimés : anonymisation) |
+| `0020_expenses` | `expense_categories`, `expense_claims`, `expense_lines` (lignes et montant immuables, notes jamais supprimées) |
+| `0019_loans` | `employee_loans`, `employee_loan_installments` (échéancier immuable, jamais supprimé) |
+| `0018_overtime` | `payroll_overtime` (heures supplémentaires par employé/mois/palier ; données immuables, statut pending → approved → applied, jamais supprimées) |
+| `0015_back_pays` | `payroll_back_pays` (rappels et régularisations, immuables, jamais supprimés) |
+| `0016_payment_templates` | `payment_templates` (modèles d'import/export versionnés et immuables) |
 | `0008_account_security` | `user_mfa`, `mfa_recovery_codes`, `mfa_challenges`, `password_resets` |
 
 ## Invariants garantis par la base

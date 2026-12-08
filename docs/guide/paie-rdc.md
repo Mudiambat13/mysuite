@@ -22,11 +22,14 @@ Montants **mensuels, en CDF** (barème annuel ÷ 12).
 
 ## Ce qui reste à compléter
 
-- **CNSS** : le décret prévoit un **taux transitoire de 4 %** (au lieu de 6,5 %) pour les prestations familiales dans l'**ex-province du Katanga** ; sa durée n'est pas connue. Il fixe aussi un **plancher** : la base de cotisation ne peut pas être inférieure au SMIG (art. 8), non modélisé. Aucun plafond n'y figure ; une source secondaire en évoque un par arrêté, non établi.
-- **INPP** (environ 1 à 3 % selon la taille de l'entreprise) et **ONEM** : valeurs contradictoires, non incluses.
+- **CNSS ex-Katanga** : le décret (art. 10) ne prévoit le taux de 4 % pour les prestations familiales de l'ex-province du Katanga qu'à titre **transitoire**, avant l'application des taux généraux au 1er janvier 2019. Le modèle applique donc 6,5 % partout et la variante Katanga a été retirée ; lecture à confirmer auprès de la CNSS (Lualaba, Haut-Katanga, Tanganyika, Haut-Lomami). Il fixe aussi un **plancher** : la base de cotisation ne peut pas être inférieure au SMIG (art. 8), non modélisé. Aucun plafond n'y figure ; une source secondaire en évoque un par arrêté, non établi.
+- **ONEM** : 0,5 % de la rémunération mensuelle, à la charge de l'employeur, selon un arrêté ministériel publié le 20/08/2025 (source de presse ; l'arrêté n'a pas été consulté), contre 0,2 % auparavant. Inclus dans le modèle.
+- **INPP** : depuis le 01/01/2026, 3,5 % (privé de 1 à 50 travailleurs, modèle de base), 3 % (51 à 300), 2 % (plus de 300), 4 % (public), employeur, sur le brut (source secondaire). Un modèle par catégorie d'employeur est proposé : choisissez celui qui correspond à l'effectif de la société.
 - Abattement pour frais professionnels et autres déductions de la base : non établis, non modélisés.
-- Minimum de perception, avantages en nature, indemnités exonérées, heures supplémentaires.
-- **Devises** : le modèle est en CDF. MySuite ne convertit pas. Une société en USD verra un avertissement rouge et ne doit pas l'utiliser en l'état.
+- Minimum de perception, avantages en nature, indemnités exonérées, heures supplémentaires (paramétrables, volontairement laissées vides : voir [Heures supplémentaires](heures-supplementaires.md)).
+- **Devises** : le modèle est en CDF. Le salaire de base d'un employé rémunéré en USD est converti en CDF avec le taux du jeu de règles (`fx.rates`, **1 USD = 2 300 CDF** dans le modèle, valeur communiquée par l'utilisateur et non issue d'un texte officiel). Le taux est versionné et approuvé à deux comme le reste ; sans taux pour une devise, le calcul est refusé. L'original, les devises et le taux figurent dans l'entrée du bulletin. Primes, retenues, rappels et SMIG sont supposés exprimés dans la devise de la société. Une société en USD doit adapter le modèle (barème en USD).
+- **Prorata des mois incomplets** : une personne entrée ou sortie en cours de mois est payée au prorata de ses jours calendaires de présence (salaire de base, indemnités récurrentes et plancher SMIG). C'est une convention du modèle, **pas un texte de loi** : la méthode se règle dans le paramètre `proration` du jeu de règles (`none`, `calendar_days`, `fixed_days` avec `fixed_days`, `prorate_allowances`) et doit être confirmée. Le bulletin affiche « Prorata 15/30 jours » et la présence est conservée dans l'entrée du bulletin.
+- **Taux de change fiscal** : la source officielle et la date de référence du taux (jour de paie, moyenne mensuelle, taux BCC) restent à établir avec un expert.
 
 ## Utiliser le modèle
 

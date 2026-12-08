@@ -17,11 +17,29 @@ pub fn routes() -> Router<AppState> {
 
 async fn list_templates(auth: Auth) -> AppResult<Json<Vec<Value>>> {
     auth.require(Permission::PayrollRulesManage)?;
-    Ok(Json(vec![drc_template(), drc_template_katanga()]))
+    Ok(Json(vec![
+        drc_template(),
+        drc_template_inpp(
+            "51-300",
+            "0.03",
+            "entreprise privée de 51 à 300 travailleurs",
+        ),
+        drc_template_inpp(
+            "plus-300",
+            "0.02",
+            "entreprise privée de plus de 300 travailleurs",
+        ),
+        drc_template_inpp("public", "0.04", "entreprise ou établissement public"),
+    ]))
 }
 
 /// Paramètres du moteur pour le modèle RDC (montants mensuels, CDF).
 pub fn drc_params() -> Value {
+    drc_params_with_inpp("0.035")
+}
+
+/// Mêmes paramètres, avec le taux INPP de la catégorie d'employeur (voir `a_completer`).
+pub fn drc_params_with_inpp(inpp_rate: &str) -> Value {
     json!({
         "rounding_scale": 0,
         "rounding_mode": "half_up",
@@ -31,9 +49,14 @@ pub fn drc_params() -> Value {
         "employer_contributions": [
             { "code": "CNSS_PENSION_PAT", "label": "CNSS pension — part patronale", "rate": "0.05", "base": "gross", "ceiling": null, "floor_to_minimum_wage": true },
             { "code": "CNSS_PF_PAT", "label": "CNSS prestations familiales — part patronale", "rate": "0.065", "base": "gross", "ceiling": null, "floor_to_minimum_wage": true },
-            { "code": "CNSS_RP_PAT", "label": "CNSS risques professionnels — part patronale", "rate": "0.015", "base": "gross", "ceiling": null, "floor_to_minimum_wage": true }
+            { "code": "CNSS_RP_PAT", "label": "CNSS risques professionnels — part patronale", "rate": "0.015", "base": "gross", "ceiling": null, "floor_to_minimum_wage": true },
+            { "code": "ONEM_PAT", "label": "ONEM — contribution patronale", "rate": "0.005", "base": "gross", "ceiling": null, "floor_to_minimum_wage": false },
+            { "code": "INPP_PAT", "label": "INPP — contribution patronale", "rate": inpp_rate, "base": "gross", "ceiling": null, "floor_to_minimum_wage": false }
         ],
         "tax_base_after_employee_contributions": true,
+        "fx": { "rates": { "USD": "2300" } },
+        "proration": { "mode": "calendar_days", "fixed_days": 30, "prorate_allowances": true },
+        "back_pay": { "fiscal_year_start_month": 1, "prior_fiscal_year": { "mode": "block" } },
         "tax": {
             "code": "IRPP",
             "label": "IRPP (ex-IPR)",
@@ -50,19 +73,16 @@ pub fn drc_params() -> Value {
     })
 }
 
-/// Variante pour l'ex-province du Katanga : prestations familiales au taux transitoire de 4 % (décret 18/041, art. 10).
-/// La durée de validité de ce taux transitoire n'est pas établie : à confirmer auprès de la CNSS.
-pub fn drc_template_katanga() -> Value {
+/// Variante selon la catégorie d'employeur pour l'INPP (taux selon l'effectif).
+pub fn drc_template_inpp(suffix: &str, rate: &str, categorie: &str) -> Value {
     let mut t = drc_template();
-    t["id"] = json!("CD-2026-brouillon-ex-katanga");
-    t["name"] = json!("RDC — modèle 2026, ex-Katanga (à valider)");
-    t["params"]["employer_contributions"][1]["rate"] = json!("0.04");
-    t["params"]["employer_contributions"][1]["label"] =
-        json!("CNSS prestations familiales — taux transitoire ex-Katanga");
-    t["variante"] = json!(
-        "Prestations familiales à 4 % (taux transitoire de l'ex-province du Katanga, art. 10 du décret 18/041) au lieu de 6,5 %. \
-Durée de validité du taux transitoire non établie : à confirmer auprès de la CNSS avant usage."
-    );
+    t["id"] = json!(format!("CD-2026-brouillon-inpp-{suffix}"));
+    t["name"] = json!(format!("RDC — modèle 2026, {categorie} (à valider)"));
+    t["params"] = drc_params_with_inpp(rate);
+    t["variante"] = json!(format!(
+        "INPP au taux de {} % ({categorie}) ; le modèle de base suppose 3,5 % (entreprise privée de 1 à 50 travailleurs). Taux issu d'une source secondaire : à confirmer.",
+        (rate.parse::<f64>().unwrap_or(0.0) * 100.0)
+    ));
     t
 }
 
@@ -122,16 +142,35 @@ pub fn drc_template() -> Value {
                 "confiance": "texte du décret lu via une base juridique en ligne (droitcongolais.info), à confirmer contre le Journal officiel ; concorde avec Africarrieres ; discordant avec MonRespro (3,5 %, taux transitoire ancien)",
                 "sources": ["decret-cnss-2018", "africarrieres"]
             }
+            ,
+            {
+                "champ": "employer_contributions (ONEM)",
+                "valeur": "0,5 % de la rémunération mensuelle, employeur (arrêté ministériel publié le 20/08/2025, remplace 0,2 %).",
+                "confiance": "presse (ACP) ; l'arrêté lui-même n'a pas été consulté",
+                "sources": ["acp-onem", "arrete-onem-2018"]
+            },
+            {
+                "champ": "employer_contributions (INPP)",
+                "valeur": "Depuis le 01/01/2026 : 3,5 % (1–50), 3 % (51–300), 2 % (>300), 4 % (public) ; employeur ; brut.",
+                "confiance": "une source secondaire (PaySpace)",
+                "sources": ["payspace-inpp"]
+            }
         ],
         "a_completer": [
+            "Avances et prêts : aucune limite de retenue supposée (loans.max_share_of_net vide). Si le droit du travail ou la politique de la société en impose une, la définir et la faire approuver à deux.",
+            "Heures supplémentaires : volontairement non paramétrées (aucun palier, coefficient, diviseur horaire ni plafond supposé). À définir à partir de la source légale (Code du travail et textes d'application) : paliers et coefficients de majoration, diviseur du taux horaire, plafond mensuel, traitement vis-à-vis de la base CNSS et de l'IPR ; puis approuver à deux. Tant que c'est vide, toute saisie d'heures est refusée au calcul.",
             "CNSS : le décret n° 18/041 ne prévoit aucun plafond de rémunération (le modèle n'en applique pas) ; une source secondaire évoque un plafond fixé par arrêté ministériel, non établi : à confirmer auprès de la CNSS.",
-            "CNSS : le décret prévoit un taux transitoire de 4 % (au lieu de 6,5 %) pour les prestations familiales dans l'ex-province du Katanga (art. 10) ; sa durée de validité est inconnue : à confirmer pour les sociétés concernées (Haut-Katanga, Lualaba, Tanganyika, Haut-Lomami).",
+            "CNSS ex-Katanga : le décret 18/041 (art. 10) ne prévoit le taux de 4 % pour les prestations familiales de l'ex-province du Katanga qu'à titre transitoire, en attendant l'application des taux généraux au 1er janvier 2019 ; le modèle applique donc 6,5 % partout (variante Katanga retirée). Lecture à confirmer auprès de la CNSS pour les sociétés du Haut-Katanga, Lualaba, Tanganyika et Haut-Lomami.",
             "CNSS : majoration possible jusqu'au double du taux risques professionnels pour un employeur en infraction (art. 5), et taux de 1,5 % général à confirmer selon le secteur.",
+            "Rappels de salaire : par défaut intégrés au brut (donc à la base CNSS et à l'assiette de l'impôt) du mois de paiement ; la soumission du rappel aux cotisations CNSS est à confirmer. Exercice fiscal supposé calendaire (à confirmer). Rappels d'exercices antérieurs : traitement non défini, calcul bloqué (mode « block ») tant qu'un traitement n'est pas validé par un expert et approuvé à deux.",
             "SMIG : importer la grille et affecter une classe à chaque employé pour activer le plancher de la base CNSS ; sans classe, aucun plancher n'est appliqué.",
-            "INPP (environ 1 % à 3 % selon la taille de l'entreprise) et ONEM (environ 0,2 % à 0,5 % — valeurs contradictoires selon les sources) : non inclus, à ajouter selon la situation de la société.",
+            "ONEM : 0,5 % de la rémunération mensuelle à la charge de l'employeur, selon un arrêté ministériel publié le 20/08/2025 (presse, ACP) qui remplace le taux de 0,2 % de l'arrêté n° 095/CAB/MINETAT/MTEPS/01/2018 ; numéro et date d'entrée en vigueur de l'arrêté non établis. Assiette supposée : brut. Exonérations éventuelles non modélisées.",
+            "INPP : depuis le 01/01/2026, 3,5 % (privé, 1 à 50 travailleurs, taux du modèle de base), 3 % (51 à 300), 2 % (plus de 300), 4 % (public), à la charge de l'employeur sur la rémunération brute (PaySpace) ; arrêté interministériel non identifié. Choisir le modèle correspondant à l'effectif de la société.",
             "Abattement forfaitaire pour frais professionnels et autres déductions de la base imposable : non établis ni modélisés.",
             "Minimum de perception (une source mentionne 2 000 FC/mois) : non établi ni modélisé.",
-            "Avantages en nature, indemnités exonérées (art. 69), heures supplémentaires, paie en USD et règle de conversion en CDF : non modélisés.",
+            "Taux de change : 1 USD = 2 300 CDF, valeur communiquée par l'utilisateur (non issue d'un texte officiel) ; seul le salaire de base est converti, avec le taux du jeu de règles (versionné, approuvé à deux), et les primes, retenues, rappels et le SMIG sont supposés exprimés dans la devise de la société. Le taux de change fiscal officiel (source, date de référence) reste à établir.",
+            "Prorata des mois incomplets (entrée ou sortie en cours de mois) : le modèle utilise les jours calendaires présents / jours du mois, appliqués au salaire de base, aux indemnités récurrentes et au plancher SMIG. Cette convention n'est pas tirée d'un texte : la méthode (jours calendaires, base fixe de 26 ou 30 jours, jours ouvrables) et le sort des indemnités sont à confirmer et se règlent dans le paramètre `proration`.",
+            "Avantages en nature, indemnités exonérées (art. 69) et heures supplémentaires : non modélisés.",
             "Texte officiel de la loi n° 23/053 du 30 novembre 2023 et décret CNSS fixant les taux : à consulter directement."
         ],
         "sources": {
@@ -155,6 +194,21 @@ pub fn drc_template() -> Value {
                 "url": "https://africarrieres.com/rd-congo/pt/guide/employeur-entreprise/charges-employeur",
                 "type": "secondaire"
             },
+            "acp-onem": {
+                "titre": "ACP — Emploi : le taux de la contribution patronale pour l'ONEM passe de 0,2 % à 0,5 % (2025-08-20)",
+                "url": "https://acp.cd/economie/emploi-le-taux-de-la-contribution-patronale-pour-lonem-passe-de-02-a-05/",
+                "type": "secondaire (presse)"
+            },
+            "arrete-onem-2018": {
+                "titre": "Arrêté ministériel n° 095/CAB/MINETAT/MTEPS/01/2018 du 17 août 2018 (ONEM 0,2 %)",
+                "url": "https://droitcongolais.info/files/820.08.18-Arrete-du-17-aout-2018_contribution-patronale-onem.pdf",
+                "type": "officiel (remplacé en 2025 selon la presse)"
+            },
+            "payspace-inpp": {
+                "titre": "PaySpace — DRC INPP contribution rate changes",
+                "url": "https://payspace.com/blog/drc-inpp-contribution-rate-changes",
+                "type": "secondaire"
+            },
             "decret-cnss-2018": {
                 "titre": "Décret n° 18/041 du 24 novembre 2018 fixant les taux de cotisations dues à la CNSS",
                 "url": "https://www.droitcongolais.info/files/830.11.18.8-Decret-du-24-novembre-2018_taux-de-cotisation-cnss.pdf",
@@ -166,7 +220,7 @@ pub fn drc_template() -> Value {
                 "type": "officiel (ne contient pas les taux)"
             }
         },
-        "consulte_le": "2026-11-15"
+        "consulte_le": "2026-11-17"
     })
 }
 
@@ -184,6 +238,11 @@ mod tests {
             deductions: vec![],
             dependents,
             minimum_wage: None,
+            period: None,
+            back_pays: vec![],
+            conversion: None,
+            presence: None,
+            overtime: vec![],
         }
     }
 
@@ -196,8 +255,8 @@ mod tests {
         assert_eq!(r.tax_base, dec!(950000));
         // 162 000×3 % + 788 000×15 % = 4 860 + 118 200 = 123 060 → arrondi centaine = 123 100.
         assert_eq!(r.tax, dec!(123100));
-        // Patronal 13 % = 130 000.
-        assert_eq!(r.total_employer_contributions, dec!(130000));
+        // Patronal : CNSS 13 % + ONEM 0,5 % + INPP 3,5 % = 17 % = 170 000.
+        assert_eq!(r.total_employer_contributions, dec!(170000));
         assert_eq!(r.net, dec!(1000000) - dec!(50000) - dec!(123100));
     }
 
@@ -237,16 +296,31 @@ mod tests {
     }
 
     #[test]
-    fn katanga_variant_only_changes_family_benefits_rate() {
-        let (a, b) = (drc_template(), drc_template_katanga());
-        assert_eq!(a["params"]["employer_contributions"][1]["rate"], "0.065");
-        assert_eq!(b["params"]["employer_contributions"][1]["rate"], "0.04");
-        assert_eq!(a["params"]["tax"], b["params"]["tax"]);
-        assert!(b["variante"].as_str().unwrap().contains("confirmer"));
-        let rules: RuleSet = serde_json::from_value(b["params"].clone()).unwrap();
-        let r = compute(&input(dec!(1000000), 0), &rules).unwrap();
-        // 5 % + 4 % + 1,5 % = 10,5 % de 1 000 000.
-        assert_eq!(r.total_employer_contributions, dec!(105000));
+    fn inpp_variants_only_change_the_inpp_rate() {
+        let base = drc_template();
+        for (suffix, rate, total) in [
+            ("51-300", "0.03", dec!(165000)),
+            ("plus-300", "0.02", dec!(155000)),
+            ("public", "0.04", dec!(175000)),
+        ] {
+            let v = drc_template_inpp(suffix, rate, "x");
+            assert_eq!(base["params"]["tax"], v["params"]["tax"]);
+            let rules: RuleSet = serde_json::from_value(v["params"].clone()).unwrap();
+            let r = compute(&input(dec!(1000000), 0), &rules).unwrap();
+            assert_eq!(r.total_employer_contributions, total, "{suffix}");
+            assert!(v["variante"].as_str().unwrap().contains("confirmer"));
+        }
+    }
+
+    #[test]
+    fn onem_and_inpp_do_not_use_the_minimum_wage_floor_and_katanga_variant_is_gone() {
+        let t = drc_template();
+        let c = t["params"]["employer_contributions"].as_array().unwrap();
+        for code in ["ONEM_PAT", "INPP_PAT"] {
+            let l = c.iter().find(|x| x["code"] == code).unwrap();
+            assert_eq!(l["floor_to_minimum_wage"], false);
+        }
+        assert!(!t.to_string().contains("ex-katanga\""));
     }
 
     #[test]
@@ -256,7 +330,8 @@ mod tests {
         i.minimum_wage = Some(dec!(559000));
         let r = compute(&i, &rules).unwrap();
         assert_eq!(r.total_employee_contributions, dec!(27950));
-        assert_eq!(r.total_employer_contributions, dec!(72670));
+        // CNSS 13 % sur le plancher (559 000) = 72 670 ; ONEM + INPP 4 % sur le brut (400 000) = 16 000.
+        assert_eq!(r.total_employer_contributions, dec!(88670));
     }
 
     #[test]

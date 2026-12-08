@@ -16,9 +16,10 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use chrono::{NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use mysuite_payroll::{
-    Allowance, Deduction, LineKind, PayrollInput, PayrollResult, RuleSet, compute,
+    Allowance, BackPay, Conversion, Deduction, LineKind, OvertimeHours, PayrollInput,
+    PayrollResult, RuleSet, compute, convert_amount,
 };
 use mysuite_shared::permissions::{Permission, has_permission};
 use rust_decimal::Decimal;
@@ -98,6 +99,11 @@ async fn create_rule_set(
         deductions: vec![],
         dependents: 0,
         minimum_wage: None,
+        period: None,
+        back_pays: vec![],
+        conversion: None,
+        presence: None,
+        overtime: vec![],
     };
     compute(&probe, &rules).map_err(|e| AppError::Validation(e.to_string()))?;
     let normalized = serde_json::to_value(&rules).map_err(|e| AppError::Internal(e.into()))?;
@@ -347,22 +353,38 @@ async fn compute_items(
     rules: &RuleSet,
 ) -> AppResult<Vec<String>> {
     let (start, end) = month_bounds(year, month)?;
-    let employees: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT id, matricule, first_name, last_name FROM employees
+    let employees: Vec<(Uuid, String, String, String, NaiveDate, Option<NaiveDate>)> = sqlx::query_as(
+        "SELECT id, matricule, first_name, last_name, hire_date, exit_date FROM employees
          WHERE tenant_id = $1 AND status IN ('active','on_leave') AND hire_date <= $3 AND (exit_date IS NULL OR exit_date >= $2) ORDER BY last_name, first_name",
     )
     .bind(tenant_id).bind(start).bind(end).fetch_all(&mut **tx).await?;
 
+    let (tenant_currency,): (String,) =
+        sqlx::query_as("SELECT currency FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_one(&mut **tx)
+            .await?;
     let mut warnings = Vec::new();
-    for (eid, matricule, first, last) in employees {
-        let comp: Option<(Decimal,)> = sqlx::query_as("SELECT base_salary FROM employee_compensation WHERE employee_id = $1 AND tenant_id = $2 AND effective_from <= $3 ORDER BY effective_from DESC LIMIT 1")
+    for (eid, matricule, first, last, hire, exit) in employees {
+        // Jours calendaires de présence dans le mois (entrée ou sortie en cours de mois).
+        let from = hire.max(start);
+        let to = exit.map_or(end, |x| x.min(end));
+        let presence = Some((
+            ((to - from).num_days() + 1) as u32,
+            ((end - start).num_days() + 1) as u32,
+        ));
+        let comp: Option<(Decimal, String)> = sqlx::query_as("SELECT base_salary, currency FROM employee_compensation WHERE employee_id = $1 AND tenant_id = $2 AND effective_from <= $3 ORDER BY effective_from DESC LIMIT 1")
             .bind(eid).bind(tenant_id).bind(end).fetch_optional(&mut **tx).await?;
-        let Some((base,)) = comp else {
+        let Some((base_original, comp_currency)) = comp else {
             warnings.push(format!(
                 "{matricule} {first} {last} : aucune rémunération définie, ignoré"
             ));
             continue;
         };
+        // Le salaire de base est converti vers la devise de la société avec le taux du jeu de règles
+        // (versionné et approuvé) ; l'original et le taux sont conservés dans l'entrée du bulletin.
+        let (base, rate) = convert_amount(base_original, &comp_currency, &tenant_currency, rules)
+            .map_err(|e| AppError::Validation(format!("{matricule} : {e}")))?;
         let dependents: Option<(i16,)> = sqlx::query_as("SELECT dependents FROM employee_dependents WHERE employee_id = $1 AND tenant_id = $2 AND effective_from <= $3 ORDER BY effective_from DESC LIMIT 1")
             .bind(eid).bind(tenant_id).bind(end).fetch_optional(&mut **tx).await?;
         let minimum_wage = crate::wagegrid::minimum_monthly(&mut **tx, tenant_id, eid, end).await?;
@@ -376,7 +398,65 @@ async fn compute_items(
             deductions: vec![],
             dependents: dependents.map_or(0, |(n,)| n.max(0) as u32),
             minimum_wage,
+            period: Some((year, month as u32)),
+            back_pays: vec![],
+            conversion: (!comp_currency.eq_ignore_ascii_case(&tenant_currency)).then(|| {
+                Conversion {
+                    original_amount: base_original,
+                    from: comp_currency.to_ascii_uppercase(),
+                    to: tenant_currency.clone(),
+                    rate,
+                }
+            }),
+            presence,
+            overtime: vec![],
         };
+        // Rappels approuvés payés dans ce mois (jamais ceux déjà appliqués à une autre paie).
+        let back: Vec<(Uuid, String, Decimal, NaiveDate, NaiveDate, NaiveDate)> = sqlx::query_as(
+            "SELECT id, label, amount, origin_from, origin_to, payment_date FROM payroll_back_pays
+             WHERE tenant_id = $1 AND employee_id = $2 AND status = 'approved' AND applied_run_id IS NULL
+               AND payment_date BETWEEN $3 AND $4 ORDER BY payment_date, created_at",
+        )
+        .bind(tenant_id).bind(eid).bind(start).bind(end).fetch_all(&mut **tx).await?;
+        for (id, label, amount, from, to, paid) in back {
+            input.back_pays.push(BackPay {
+                id: id.to_string(),
+                label,
+                amount,
+                origin_from: (from.year(), from.month()),
+                origin_to: (to.year(), to.month()),
+                paid_on: paid.to_string(),
+            });
+        }
+        // Heures supplémentaires approuvées de la période, pas encore appliquées.
+        let ot: Vec<(Uuid, String, Decimal)> = sqlx::query_as(
+            "SELECT id, tier, hours FROM payroll_overtime
+             WHERE tenant_id = $1 AND employee_id = $2 AND status = 'approved' AND applied_run_id IS NULL
+               AND year = $3 AND month = $4 ORDER BY created_at",
+        )
+        .bind(tenant_id).bind(eid).bind(year).bind(month).fetch_all(&mut **tx).await?;
+        for (id, tier, hours) in ot {
+            input.overtime.push(OvertimeHours {
+                id: id.to_string(),
+                tier,
+                hours,
+            });
+        }
+        // Échéances d'avances et prêts approuvés du mois, pas encore retenues : retenues `LOAN_*`.
+        let loans: Vec<(Uuid, String, i32, i32, Decimal)> = sqlx::query_as(
+            "SELECT i.id, l.label, i.seq, l.installments, i.amount
+             FROM employee_loan_installments i JOIN employee_loans l ON l.id = i.loan_id AND l.tenant_id = i.tenant_id
+             WHERE i.tenant_id = $1 AND l.employee_id = $2 AND l.status = 'approved' AND i.status = 'scheduled'
+               AND i.year = $3 AND i.month = $4 ORDER BY l.created_at, i.seq",
+        )
+        .bind(tenant_id).bind(eid).bind(year).bind(month).fetch_all(&mut **tx).await?;
+        for (iid, label, seq, total, amount) in loans {
+            input.deductions.push(Deduction {
+                code: crate::loans::installment_code(iid),
+                label: format!("Retenue : {label} ({seq}/{total})"),
+                amount,
+            });
+        }
         for (kind, code, label, amount) in items {
             if kind == "allowance" {
                 input.allowances.push(Allowance {
@@ -524,6 +604,105 @@ async fn validate_run(
     if run.0 != "draft" {
         return Err(AppError::Conflict("la paie n'est pas en brouillon".into()));
     }
+    // Rappels : tous ceux de la période doivent être inclus dans le calcul, aucun ne doit rester en attente.
+    let included: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT DISTINCT (bp->>'id')::uuid FROM payroll_items i, jsonb_array_elements(i.input->'back_pays') bp
+         WHERE i.run_id = $1 AND i.tenant_id = $2",
+    )
+    .bind(id)
+    .bind(t.tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let ids: Vec<Uuid> = included.into_iter().map(|r| r.0).collect();
+    let (outstanding,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM payroll_back_pays b, payroll_runs r, payroll_periods p
+         WHERE r.id = $1 AND p.id = r.period_id AND b.tenant_id = r.tenant_id AND b.tenant_id = $2
+           AND b.status IN ('pending','approved') AND b.payment_date >= make_date(p.year, p.month, 1)
+           AND b.payment_date < (make_date(p.year, p.month, 1) + interval '1 month')::date
+           AND NOT (b.id = ANY($3))",
+    )
+    .bind(id)
+    .bind(t.tenant_id)
+    .bind(&ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if outstanding > 0 {
+        return Err(AppError::Conflict(format!(
+            "{outstanding} rappel(s) de salaire de cette période ne sont pas inclus (en attente d'approbation, ou approuvés après le calcul) : approuver ou annuler, puis recalculer"
+        )));
+    }
+    let ot_included: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT DISTINCT (o->>'id')::uuid FROM payroll_items i, jsonb_array_elements(i.input->'overtime') o
+         WHERE i.run_id = $1 AND i.tenant_id = $2",
+    )
+    .bind(id)
+    .bind(t.tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let ot_ids: Vec<Uuid> = ot_included.into_iter().map(|r| r.0).collect();
+    let (ot_outstanding,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM payroll_overtime o, payroll_runs r, payroll_periods p
+         WHERE r.id = $1 AND p.id = r.period_id AND o.tenant_id = r.tenant_id AND o.tenant_id = $2
+           AND o.status IN ('pending','approved') AND o.year = p.year AND o.month = p.month
+           AND NOT (o.id = ANY($3))",
+    )
+    .bind(id)
+    .bind(t.tenant_id)
+    .bind(&ot_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if ot_outstanding > 0 {
+        return Err(AppError::Conflict(format!(
+            "{ot_outstanding} saisie(s) d'heures supplémentaires de cette période ne sont pas incluses (en attente d'approbation, ou approuvées après le calcul) : approuver ou annuler, puis recalculer"
+        )));
+    }
+    sqlx::query("UPDATE payroll_overtime SET status = 'applied', applied_run_id = $3 WHERE tenant_id = $1 AND id = ANY($2)")
+        .bind(t.tenant_id)
+        .bind(&ot_ids)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let loan_included: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT DISTINCT n.id FROM payroll_items i, jsonb_array_elements(i.input->'deductions') d,
+                employee_loan_installments n
+         WHERE i.run_id = $1 AND i.tenant_id = $2 AND n.tenant_id = i.tenant_id
+           AND d->>'code' = 'LOAN_' || replace(n.id::text, '-', '')",
+    )
+    .bind(id)
+    .bind(t.tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let loan_ids: Vec<Uuid> = loan_included.into_iter().map(|r| r.0).collect();
+    let (loan_outstanding,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM employee_loan_installments n
+         JOIN employee_loans l ON l.id = n.loan_id AND l.tenant_id = n.tenant_id,
+         payroll_runs r, payroll_periods p
+         WHERE r.id = $1 AND p.id = r.period_id AND n.tenant_id = r.tenant_id AND n.tenant_id = $2
+           AND n.status = 'scheduled' AND l.status IN ('pending','approved')
+           AND n.year = p.year AND n.month = p.month AND NOT (n.id = ANY($3))",
+    )
+    .bind(id)
+    .bind(t.tenant_id)
+    .bind(&loan_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if loan_outstanding > 0 {
+        return Err(AppError::Conflict(format!(
+            "{loan_outstanding} échéance(s) d'avance ou de prêt de cette période ne sont pas incluses (demande en attente d'approbation, ou approuvée après le calcul) : approuver ou annuler, puis recalculer"
+        )));
+    }
+    sqlx::query("UPDATE employee_loan_installments SET status = 'applied', applied_run_id = $3 WHERE tenant_id = $1 AND id = ANY($2)")
+        .bind(t.tenant_id)
+        .bind(&loan_ids)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE payroll_back_pays SET status = 'applied', applied_run_id = $3 WHERE tenant_id = $1 AND id = ANY($2)")
+        .bind(t.tenant_id)
+        .bind(&ids)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE payroll_runs SET status='validated', validated_by=$3, validated_at=now() WHERE id=$1 AND tenant_id=$2").bind(id).bind(t.tenant_id).bind(auth.user_id).execute(&mut *tx).await?;
     audit::record(
         &mut *tx,
@@ -532,7 +711,7 @@ async fn validate_run(
         "payroll_run.validate",
         "payroll_run",
         Some(id.to_string()),
-        json!({}),
+        json!({"back_pays_applied": ids.len(), "overtime_applied": ot_ids.len(), "loan_installments_applied": loan_ids.len()}),
     )
     .await?;
     tx.commit().await?;

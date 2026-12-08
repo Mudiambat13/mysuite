@@ -4,23 +4,35 @@ pub mod analytics;
 pub mod attendance;
 pub mod audit;
 pub mod auth;
+pub mod backpay;
+pub mod blob;
 pub mod config;
 pub mod contract_docs;
 pub mod contracts;
 pub mod documents;
 pub mod employees;
 pub mod error;
+pub mod expenses;
 pub mod leave;
+pub mod loans;
 pub mod mail;
+pub mod metrics;
+pub mod notifications;
+pub mod notify;
 pub mod organization;
+pub mod overtime;
+pub mod payment_templates;
+pub mod payments;
 pub mod payroll;
 pub mod payroll_templates;
 pub mod pdf;
+pub mod recruitment;
 pub mod reports;
 pub mod seed;
 pub mod state;
 pub mod tenants;
 pub mod timeclock;
+pub mod training;
 pub mod wagegrid;
 
 use axum::{
@@ -57,6 +69,15 @@ pub fn build_router(state: AppState) -> Router {
         .merge(contracts::routes())
         .merge(contract_docs::routes())
         .merge(documents::routes())
+        .merge(payments::routes())
+        .merge(payment_templates::routes())
+        .merge(backpay::routes())
+        .merge(overtime::routes())
+        .merge(loans::routes())
+        .merge(expenses::routes())
+        .merge(recruitment::routes())
+        .merge(training::routes())
+        .merge(notifications::routes())
         .merge(leave::routes())
         .merge(payroll::routes())
         .merge(payroll_templates::routes())
@@ -65,11 +86,16 @@ pub fn build_router(state: AppState) -> Router {
         .merge(analytics::routes())
         .merge(attendance::routes())
         .merge(timeclock::routes())
-        .layer(middleware::from_fn(auth::csrf_guard));
+        .layer(middleware::from_fn(auth::csrf_guard))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::ratelimit::auth_rate_limit,
+        ));
 
     let mut app = Router::new()
         .route("/health", get(live))
         .route("/health/ready", get(ready))
+        .route("/metrics", get(metrics::endpoint))
         .nest("/api/v1", api)
         .nest("/api/v1/device", timeclock::device_routes())
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
@@ -88,6 +114,10 @@ pub fn build_router(state: AppState) -> Router {
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            metrics::track,
         ))
         .layer(TraceLayer::new_for_http());
 

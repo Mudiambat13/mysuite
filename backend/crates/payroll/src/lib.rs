@@ -7,8 +7,11 @@ mod engine;
 mod rules;
 
 pub use engine::{
-    Allowance, Deduction, LineKind, PayLine, PayrollError, PayrollInput, PayrollResult, compute,
+    Allowance, BackPay, Conversion, Deduction, LineKind, OvertimeHours, PayLine, PayrollError,
+    PayrollInput, PayrollResult, compute, convert_amount,
 };
 pub use rules::{
-    Bracket, Contribution, ContributionBase, FamilyReduction, RoundingMode, RuleSet, TaxRule,
+    BackPayRule, Bracket, Contribution, ContributionBase, FamilyReduction, FxRule, LoanRule,
+    OvertimeRule, OvertimeTier, PriorYearTreatment, ProrationMode, ProrationRule, RoundingMode,
+    RuleSet, TaxRule,
 };

@@ -65,6 +65,17 @@ pub enum Permission {
     AttendanceManage,
     ReportsRead,
     AuditRead,
+    ExpenseOwn,
+    ExpenseApprove,
+    ExpenseReadAll,
+    ExpensePay,
+    ExpenseCategoriesManage,
+    RecruitmentRead,
+    RecruitmentManage,
+    TrainingOwn,
+    TrainingApprove,
+    TrainingReadAll,
+    TrainingManage,
 }
 
 impl Permission {
@@ -94,6 +105,17 @@ impl Permission {
             Permission::AttendanceManage => "attendance_manage",
             Permission::ReportsRead => "reports_read",
             Permission::AuditRead => "audit_read",
+            Permission::ExpenseOwn => "expense_own",
+            Permission::ExpenseApprove => "expense_approve",
+            Permission::ExpenseReadAll => "expense_read_all",
+            Permission::ExpensePay => "expense_pay",
+            Permission::ExpenseCategoriesManage => "expense_categories_manage",
+            Permission::RecruitmentRead => "recruitment_read",
+            Permission::RecruitmentManage => "recruitment_manage",
+            Permission::TrainingOwn => "training_own",
+            Permission::TrainingApprove => "training_approve",
+            Permission::TrainingReadAll => "training_read_all",
+            Permission::TrainingManage => "training_manage",
         }
     }
 }
@@ -124,6 +146,17 @@ pub fn permissions_for(role: Role) -> &'static [Permission] {
             AttendanceManage,
             ReportsRead,
             AuditRead,
+            ExpenseOwn,
+            ExpenseApprove,
+            ExpenseReadAll,
+            ExpensePay,
+            ExpenseCategoriesManage,
+            RecruitmentRead,
+            RecruitmentManage,
+            TrainingOwn,
+            TrainingApprove,
+            TrainingReadAll,
+            TrainingManage,
         ],
         Role::HrManager => &[
             OrgRead,
@@ -143,6 +176,16 @@ pub fn permissions_for(role: Role) -> &'static [Permission] {
             AttendanceRead,
             AttendanceManage,
             ReportsRead,
+            ExpenseOwn,
+            ExpenseApprove,
+            ExpenseReadAll,
+            ExpenseCategoriesManage,
+            RecruitmentRead,
+            RecruitmentManage,
+            TrainingOwn,
+            TrainingApprove,
+            TrainingReadAll,
+            TrainingManage,
         ],
         Role::PayrollManager => &[
             OrgRead,
@@ -158,6 +201,11 @@ pub fn permissions_for(role: Role) -> &'static [Permission] {
             AttendanceClockOwn,
             AttendanceRead,
             ReportsRead,
+            ExpenseOwn,
+            ExpenseReadAll,
+            ExpensePay,
+            ExpenseCategoriesManage,
+            TrainingOwn,
         ],
         Role::Manager => &[
             OrgRead,
@@ -167,8 +215,19 @@ pub fn permissions_for(role: Role) -> &'static [Permission] {
             PayslipReadOwn,
             AttendanceClockOwn,
             AttendanceRead,
+            ExpenseOwn,
+            ExpenseApprove,
+            TrainingOwn,
+            TrainingApprove,
         ],
-        Role::Employee => &[OrgRead, LeaveRequestOwn, PayslipReadOwn, AttendanceClockOwn],
+        Role::Employee => &[
+            OrgRead,
+            LeaveRequestOwn,
+            PayslipReadOwn,
+            AttendanceClockOwn,
+            ExpenseOwn,
+            TrainingOwn,
+        ],
         Role::Auditor => &[
             OrgRead,
             EmployeesRead,
@@ -178,6 +237,8 @@ pub fn permissions_for(role: Role) -> &'static [Permission] {
             AttendanceRead,
             ReportsRead,
             AuditRead,
+            ExpenseReadAll,
+            TrainingReadAll,
         ],
     }
 }
@@ -245,6 +306,40 @@ mod tests {
         assert!(!has_permission(Role::Manager, AttendanceManage));
         assert!(!has_permission(Role::Auditor, AttendanceManage));
         assert!(has_permission(Role::HrManager, AttendanceManage));
+    }
+
+    #[test]
+    fn expense_permissions_are_scoped_by_role() {
+        assert!(has_permission(Role::Employee, TrainingOwn));
+        assert!(!has_permission(Role::Employee, TrainingApprove));
+        assert!(has_permission(Role::Manager, TrainingApprove));
+        assert!(!has_permission(Role::Manager, TrainingManage));
+        assert!(has_permission(Role::Auditor, TrainingReadAll));
+        assert!(!has_permission(Role::Auditor, TrainingManage));
+        assert!(has_permission(Role::HrManager, TrainingManage));
+        assert!(has_permission(Role::Employee, ExpenseOwn));
+        assert!(!has_permission(Role::Employee, ExpenseApprove));
+        assert!(has_permission(Role::Manager, ExpenseApprove));
+        assert!(!has_permission(Role::Manager, ExpenseReadAll));
+        assert!(has_permission(Role::PayrollManager, ExpensePay));
+        assert!(!has_permission(Role::HrManager, ExpensePay));
+        assert!(has_permission(Role::Auditor, ExpenseReadAll));
+        assert!(!has_permission(Role::Auditor, ExpenseOwn));
+        assert!(!has_permission(Role::Auditor, ExpensePay));
+    }
+
+    #[test]
+    fn recruitment_is_reserved_to_hr_roles() {
+        assert!(has_permission(Role::HrAdmin, RecruitmentManage));
+        assert!(has_permission(Role::HrManager, RecruitmentRead));
+        for r in [
+            Role::Manager,
+            Role::Employee,
+            Role::Auditor,
+            Role::PayrollManager,
+        ] {
+            assert!(!has_permission(r, RecruitmentRead), "{r:?}");
+        }
     }
 
     #[test]

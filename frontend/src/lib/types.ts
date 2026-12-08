@@ -424,6 +424,60 @@ export interface Dependents {
   dependents: number
   effective_from: string
 }
+export interface BackPay {
+  id: string
+  employee_id: string
+  matricule: string
+  employee_name: string
+  label: string
+  amount: string
+  origin_from: string
+  origin_to: string
+  payment_date: string
+  reason: string | null
+  regularization_of_run_id: string | null
+  status: 'pending' | 'approved' | 'applied' | 'cancelled'
+  created_by: string | null
+  approved_by: string | null
+  applied_run_id: string | null
+  created_at: string
+}
+export interface PaymentTemplate {
+  id: string
+  name: string
+  version: number
+  direction: 'export' | 'import'
+  provider_kind: 'bank' | 'mobile_money' | 'generic'
+  provider_name: string | null
+  config: Record<string, unknown>
+  created_at: string
+  archived_at: string | null
+}
+
+export interface PaymentDetail {
+  id: string
+  method: 'bank' | 'mobile_money' | 'cash'
+  provider: string | null
+  account_masked: string | null
+  holder_name: string | null
+  effective_from: string
+}
+export interface PaymentOrder {
+  employee_id: string
+  matricule: string
+  employee_name: string
+  net: string
+  method: string | null
+  provider: string | null
+  account_masked: string | null
+}
+export interface PaymentsPreview {
+  currency: string
+  total: string
+  ready: PaymentOrder[]
+  missing: PaymentOrder[]
+}
+
 export interface EmployeeDocument {
   id: string
   employee_id: string
@@ -504,4 +558,168 @@ export interface RuleTemplate {
   a_completer: string[]
   sources: Record<string, { titre: string; url: string; type: string }>
   consulte_le: string
+}
+
+export interface Overtime {
+  id: string
+  employee_id: string
+  matricule: string
+  employee_name: string
+  year: number
+  month: number
+  tier: string
+  hours: string
+  note: string | null
+  status: 'pending' | 'approved' | 'applied' | 'cancelled'
+  created_by: string | null
+  approved_by: string | null
+  applied_run_id: string | null
+  created_at: string
+}
+
+export interface Loan {
+  id: string
+  employee_id: string
+  matricule: string
+  employee_name: string
+  kind: 'advance' | 'loan'
+  label: string
+  principal: string
+  installment_amount: string
+  installments: number
+  first_year: number
+  first_month: number
+  reason: string | null
+  status: 'pending' | 'approved' | 'cancelled'
+  created_by: string | null
+  approved_by: string | null
+  created_at: string
+  repaid: string
+  remaining: string
+}
+
+export interface ExpenseCategory {
+  id: string
+  code: string
+  label: string
+  max_amount: string | null
+  receipt_required: boolean
+  active: boolean
+}
+
+export interface ExpenseClaim {
+  id: string
+  employee_id: string
+  matricule: string
+  employee_name: string
+  title: string
+  currency: string
+  total: string
+  status: 'submitted' | 'approved' | 'rejected' | 'paid' | 'cancelled'
+  created_at: string
+  decided_at: string | null
+  decision_comment: string | null
+  paid_at: string | null
+  payment_reference: string | null
+}
+
+export interface ExpenseLine {
+  id: string
+  spent_on: string
+  category_code: string
+  category_label: string
+  description: string
+  amount: string
+  receipt_ref: string | null
+}
+
+export interface RecruitmentStage {
+  id: string
+  code: string
+  label: string
+  kind: 'active' | 'hired' | 'rejected'
+  position: number
+  active: boolean
+}
+
+export interface JobOpening {
+  id: string
+  title: string
+  description: string | null
+  headcount: number
+  status: 'draft' | 'open' | 'closed' | 'cancelled'
+  created_at: string
+  applications: number
+  hired: number
+}
+
+export interface JobApplication {
+  id: string
+  opening_id: string
+  candidate_id: string
+  first_name: string
+  last_name: string
+  email: string | null
+  phone: string | null
+  source: string | null
+  anonymized: boolean
+  stage_id: string
+  stage_code: string
+  stage_label: string
+  stage_kind: 'active' | 'hired' | 'rejected'
+  rejection_reason: string | null
+  hired_employee_id: string | null
+  average_rating: number | null
+  created_at: string
+}
+
+export interface AppNotification {
+  id: string
+  kind: string
+  title: string
+  body: string | null
+  link: string | null
+  created_at: string
+  read: boolean
+}
+
+export interface TrainingCourse {
+  id: string
+  code: string
+  title: string
+  description: string | null
+  provider: string | null
+  duration_hours: string | null
+  validity_months: number | null
+  active: boolean
+}
+
+export interface TrainingSession {
+  id: string
+  course_id: string
+  course_code: string
+  course_title: string
+  starts_on: string
+  ends_on: string
+  location: string | null
+  capacity: number | null
+  status: 'scheduled' | 'cancelled'
+  taken: number
+}
+
+export interface TrainingEnrollment {
+  id: string
+  session_id: string
+  employee_id: string
+  matricule: string
+  employee_name: string
+  course_code: string
+  course_title: string
+  starts_on: string
+  ends_on: string
+  status: 'requested' | 'approved' | 'rejected' | 'cancelled' | 'attended' | 'absent'
+  decision_comment: string | null
+  completed_on: string | null
+  valid_until: string | null
+  created_at: string
 }

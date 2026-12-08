@@ -1,16 +1,44 @@
 # Changelog
 
 ## 0.6.0
-- MFA obligatoire par société (`0013_mfa_policy.sql`) : `GET/PUT /security/policy`, l'administrateur doit avoir son propre MFA ; les membres sans MFA sont bloqués (`403 mfa_enrollment_required`) hors configuration du MFA, avec redirection dans l'interface ; audité (`tenant.mfa_policy`).
-- Pièces des employés (`0012_employee_documents.sql`) : dépôt PDF/PNG/JPEG ≤ 5 Mo vérifié sur le contenu, échéances, téléchargement et suppression audités ; nouvelles permissions `documents_read` / `documents_manage` réservées aux rôles RH.
-- Modèles de contrat par société (texte fourni par la société, champs de fusion contrôlés, salaire jamais fusionné) et génération PDF d'un contrat (`0011_contract_templates.sql`) ; audités.
-- Envoi facultatif du lien de réinitialisation par courriel (SMTP, `lettre`) : désactivé par défaut, l'échec d'envoi n'empêche pas l'émission du lien manuel ; audit `user.password_reset_emailed` ; le mot de passe SMTP n'apparaît jamais dans les journaux.
-- Grille SMIG : import CSV (vérification à blanc puis import, source officielle obligatoire, montant mensuel lu tel quel), versionnée par date d'effet et par société (migration `0010_wage_grid.sql`).
-- Classe SMIG par employé avec historique daté (`/employees/{id}/wage-class`).
-- Rapport de conformité (`/reports/smig-compliance` et `.csv`) : salaires sous le minimum signalés, **jamais bloquants** ; statuts classe/salaire/grille manquants et devises différentes.
-- Moteur : option `floor_to_minimum_wage` sur une cotisation (base CNSS non inférieure au SMIG de la classe, décret 18/041 art. 8), expliquée sur le bulletin ; sans classe ni grille, aucun plancher.
-- Modèle RDC : plancher activé sur les lignes CNSS ; variante ex-Katanga (prestations familiales 4 %, durée du taux transitoire non établie, à confirmer).
-- Écran « Grille SMIG et conformité » et carte « Classe » sur la fiche employé.
+
+### Paie
+- Heures supplémentaires (`0018_overtime.sql`) : saisie par employé, mois et palier, approbation par une autre personne, application à la validation de la paie, lignes `HS_<code>`. Paliers, coefficients, diviseur horaire et plafond mensuel viennent du paramètre `overtime` du jeu de règles. Aucune valeur par défaut, le modèle RDC reste vide.
+- Avances et prêts (`0019_loans.sql`) : échéancier sans intérêt, approbation par une autre personne, retenues `LOAN_*`, limite de retenue `loans.max_share_of_net` (aucune par défaut), échéances immuables.
+- Rappels de salaire et régularisations (`0015_back_pays.sql`) : ajoutés au brut du mois de paiement. Période d'origine, date de paiement et montant sont obligatoires et immuables. Une régularisation exige un motif et ne modifie jamais le bulletin d'origine. Le traitement des exercices antérieurs se règle dans `back_pay` (défaut `block`).
+- Modèles d'import et d'export de paiement par établissement ou opérateur (`0016_payment_templates.sql`) : versionnés, immuables, import tout-ou-rien avec simulation, export CSV via `?template_id=`.
+- Coordonnées de paiement par employé (`0014_payment_details.sql`, historisées, compte masqué) et export CSV des ordres de paiement d'une paie validée ou clôturée. Les employés sans coordonnées sont signalés et exclus.
+- Prorata des mois incomplets (`proration` du jeu de règles, aucun prorata par défaut), avec plancher SMIG proratisé et présence tracée dans le bulletin.
+- Conversion de devise du salaire de base (`fx.rates`), avec trace dans l'entrée du bulletin ; refus si le taux manque.
+- Grille SMIG (`0010_wage_grid.sql`) : import CSV avec vérification à blanc, source officielle obligatoire, versionnée par date d'effet et par société. Classe SMIG par employé avec historique (`/employees/{id}/wage-class`). Rapport de conformité (`/reports/smig-compliance`, `.csv`) : les salaires sous le minimum sont signalés, jamais bloquants. Option `floor_to_minimum_wage` sur une cotisation : base CNSS au moins égale au SMIG de la classe (décret 18/041, art. 8), sans effet si classe ou grille manquent. Écran « Grille SMIG et conformité » et carte « Classe » sur la fiche employé.
+- Modèle RDC : ONEM 0,5 % et INPP 2026 (un modèle par catégorie d'employeur) ajoutés, plancher activé sur les lignes CNSS. La variante ex-Katanga (4 %) est retirée : le taux n'était que transitoire jusqu'en 2019 selon le décret.
+
+### Nouveaux modules
+- Formation (`0024_training.sql`) : catalogue de cours (la validité d'une certification est une donnée de la société), sessions avec places, inscriptions (demande, décision par le responsable ou les RH, jamais par soi-même, refus motivé, résultat présent ou absent). La capacité est contrôlée sous verrou et l'échéance de validité est figée au résultat. Une liste des certifications à renouveler est disponible. Permissions `training_*`, écran Formation.
+- Recrutement (`0021_recruitment.sql`) : postes (brouillon, ouvert, clos), candidats et candidatures dans un parcours d'étapes propre à chaque société, historique et évaluations en ajout seul, embauche qui crée la fiche employé, anonymisation irréversible des candidats. Accès réservé aux RH. Écran Recrutement.
+- Notes de frais (`0020_expenses.sql`) : catégories définies par société (plafond par ligne et justificatif facultatifs, aucune valeur par défaut), soumission multi-lignes, approbation par le responsable direct ou les RH (jamais par soi-même, refus motivé), remboursement avec référence, lignes immuables. Permissions `expense_*`, écran Notes de frais.
+- Notifications dans l'application (`0022_notifications.sql`) : cloche avec compteur et page dédiée. Demandes à décider, décisions, remboursements, éléments de paie à approuver. Contenu générique, sans montant ni motif, chacun ne voit que les siennes.
+- Notifications par courriel (`0023_notification_preferences.sql`) : activées par chaque utilisateur (désactivées par défaut), seulement si le SMTP est configuré. Titre général et lien, envoi détaché de l'action métier.
+
+### Comptes et sécurité
+- MFA obligatoire par société (`0013_mfa_policy.sql`) : `GET/PUT /security/policy`. L'administrateur doit avoir son propre MFA. Les membres sans MFA reçoivent `403 mfa_enrollment_required` hors configuration du MFA et sont redirigés dans l'interface. Audit `tenant.mfa_policy`.
+- Rotation de `MFA_ENCRYPTION_KEY` : `mysuite rotate-mfa-key`. Rechiffrement atomique, relecture avant validation, abandon sans modification en cas d'erreur.
+- Envoi facultatif du lien de réinitialisation par courriel (SMTP, `lettre`). L'échec d'envoi n'empêche pas l'émission du lien manuel. Audit `user.password_reset_emailed`. Le mot de passe SMTP n'apparaît jamais dans les journaux.
+- Limitation de débit par IP sur l'authentification, CSP stricte, HSTS et Permissions-Policy (voir `docs/security/audit-2026-11.md`). `lettre` 0.11.24 et `zod` 4.
+
+### Documents
+- Pièces des employés (`0012_employee_documents.sql`) : PDF, PNG ou JPEG jusqu'à 5 Mo, type vérifié sur le contenu, échéances, téléchargement et suppression audités. Permissions `documents_read` et `documents_manage`, réservées aux rôles RH.
+- Stockage S3/MinIO en option (`STORAGE_BACKEND=s3`, migration `0017`) : accès par l'API uniquement, SHA-256 vérifié à la lecture, objet retiré à la suppression. Testé contre un faux S3 (moto). Dépendances ajoutées : `rusty-s3`, `reqwest` (rustls). `url` et `cookie` mis à jour (avis RustSec).
+- `mysuite migrate-documents-to-s3 [--dry-run]` : contrôle SHA-256 avant bascule, reprenable, audité.
+- Modèles de contrat par société (`0011_contract_templates.sql`) : texte fourni par la société, champs de fusion contrôlés, salaire jamais fusionné. Génération PDF d'un contrat, auditée.
+
+### Exploitation
+- `/metrics` au format Prometheus, sans dépendance ajoutée : requêtes par route, verbe et statut, durées, requêtes en cours, pool PostgreSQL, refus de limitation de débit, version, uptime. Jeton facultatif `METRICS_TOKEN`, profil compose `monitoring`, règles d'alerte.
+- Guide d'hébergement Fedora Server (Podman, firewalld, SELinux, sauvegardes). Images qualifiées `docker.io/...`, `SITE_ADDRESS`, `HTTP_PORT` et `HTTPS_PORT` configurables, `restart: unless-stopped`, unités systemd et sauvegarde quotidienne dans `deploy/fedora/`.
+- Chaîne d'approvisionnement : GitHub Actions épinglées par SHA, SBOM CycloneDX (Rust et npm) produit par la CI, script `tools/docker-digests.sh`. Node 22.12 ou plus (`engines`, `.nvmrc`), `vitest` 5, `npm audit` à 0, `ignore-scripts`, `engine-strict`, `cargo deny`, `--locked`, Dependabot, jeton CI en lecture seule.
+
+### Interface
+- Page de présentation publique sur `/` avant la connexion. La déconnexion y ramène et le cache de session est vidé. Une session expirée renvoie directement à la page de connexion.
 
 ## 0.5.0
 - Pack paie RDC : modèle de jeu de règles **brouillon** (CDF, mensuel) avec provenance par paramètre, niveau de confiance, points à compléter et sources liées ; jamais approuvé automatiquement ; avertissement si la devise de la société diffère. Valeurs issues de sources secondaires, à faire confirmer par un expert (IPR remplacé par l'IRPP au 01/01/2026 selon ces sources).
