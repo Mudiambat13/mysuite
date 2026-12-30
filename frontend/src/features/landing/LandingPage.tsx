@@ -239,7 +239,7 @@ export default function LandingPage() {
               </div>
               <img
                 src="/marketing/tableau-de-bord.png"
-                alt="Capture réelle du tableau de bord MySuite affichant la navigation, l’effectif, les absences et les graphiques."
+                alt="Aperçu du tableau de bord MySuite avec navigation latérale, indicateurs RH et graphiques."
                 className="landing-hero-image"
                 fetchPriority="high"
               />

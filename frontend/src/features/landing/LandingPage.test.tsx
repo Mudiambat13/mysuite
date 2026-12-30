@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it } from 'vitest'
 import LandingPage from './LandingPage'
@@ -22,7 +22,9 @@ describe('LandingPage', () => {
       }),
     ).toBeInTheDocument()
     expect(screen.getAllByRole('link', { name: /Voir un aperçu/ })).toHaveLength(6)
-    expect(screen.getByRole('img', { name: /Capture réelle du tableau de bord MySuite/ })).toBeInTheDocument()
+    expect(
+      screen.getByRole('img', { name: /Capture réelle du tableau de bord MySuite en mode démonstration/ }),
+    ).toBeInTheDocument()
     expect(screen.getByText(/les données affichées sont fictives/)).toBeInTheDocument()
   })
 
@@ -37,7 +39,11 @@ describe('LandingPage', () => {
     expect(screen.getByRole('button', { name: 'Fermer le menu' })).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByRole('navigation', { name: 'Navigation principale' })).toHaveClass('is-open')
 
-    fireEvent.click(screen.getByRole('link', { name: 'Modules', exact: true }))
+    fireEvent.click(
+      within(screen.getByRole('navigation', { name: 'Navigation principale' })).getByRole('link', {
+        name: 'Modules',
+      }),
+    )
     expect(screen.getByRole('button', { name: 'Ouvrir le menu' })).toHaveAttribute('aria-expanded', 'false')
   })
 })
