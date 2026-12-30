@@ -37,6 +37,10 @@
 - Guide d'hébergement Fedora Server (Podman, firewalld, SELinux, sauvegardes). Images qualifiées `docker.io/...`, `SITE_ADDRESS`, `HTTP_PORT` et `HTTPS_PORT` configurables, `restart: unless-stopped`, unités systemd et sauvegarde quotidienne dans `deploy/fedora/`.
 - Chaîne d'approvisionnement : GitHub Actions épinglées par SHA, SBOM CycloneDX (Rust et npm) produit par la CI, script `tools/docker-digests.sh`. Node 22.12 ou plus (`engines`, `.nvmrc`), `vitest` 5, `npm audit` à 0, `ignore-scripts`, `engine-strict`, `cargo deny`, `--locked`, Dependabot, jeton CI en lecture seule.
 
+### Données de test et dépendances
+- `mysuite seed-bulk [N]` : société fictive « volume » de 1 à 5000 employés (800 par défaut) avec hiérarchie, contrats, rémunérations, congés, pointages, jeu de règles de paie démo et formations. Déterministe, insertions groupées, test d'intégration.
+- `serde_json` 1.0.157, `serde` 1.0.230 et `pin-project-lite` 0.2.19 : correctifs des avis RUSTSEC-2026-0649 et RUSTSEC-2026-0650 et retrait de versions yankées (`Cargo.lock` seul).
+
 ### Interface
 - Page de présentation publique sur `/` avant la connexion. La déconnexion y ramène et le cache de session est vidé. Une session expirée renvoie directement à la page de connexion.
 

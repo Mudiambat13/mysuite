@@ -9,7 +9,7 @@ Pour un essai sur un serveur domestique Fedora (Podman, firewalld, SELinux), voi
 3. Lancer `docker compose up --build -d`, puis `docker compose exec api mysuite create-admin <email> "<nom>"`. Les migrations s'appliquent au démarrage (`RUN_MIGRATIONS=true`).
 4. Mettre en place la surveillance : `/health/ready`, les journaux de l'API et les [métriques Prometheus](supervision.md), et les [sauvegardes](backup-restore.md).
 
-PostgreSQL ne doit pas être exposé publiquement. `seed-demo` ne se lance jamais en production. La limitation de débit de l'authentification est intégrée à l'API (voir [Configuration](../demarrage/configuration.md)) ; elle repose sur `X-Forwarded-For`.
+PostgreSQL ne doit pas être exposé publiquement. `seed-demo` et `seed-bulk` ne se lancent jamais en production. La limitation de débit de l'authentification est intégrée à l'API (voir [Configuration](../demarrage/configuration.md)) ; elle repose sur `X-Forwarded-For`.
 
 ## Stockage des pièces (S3 / MinIO)
 

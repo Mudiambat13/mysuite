@@ -40,6 +40,7 @@ Deux services sont facultatifs et activés par profil : `minio` (`--profile s3`,
 | `mysuite migrate` | Applique les migrations puis quitte |
 | `mysuite create-admin <email> <nom>` | Crée l'administrateur de plateforme avec `MYSUITE_ADMIN_PASSWORD` (12 caractères au moins, lettres et chiffres). Si l'adresse existe déjà, le compte devient administrateur de plateforme et son mot de passe n'est pas modifié |
 | `mysuite seed-demo` | Crée une société fictive avec comptes et données |
+| `mysuite seed-bulk [N]` | Crée la société fictive « volume » avec N employés (800 par défaut, 5000 au plus) pour les essais de volume. Voir [Jeu de données volumineux](../developpement/environnement.md#jeu-de-donnees-volumineux) |
 | `mysuite rotate-mfa-key` | Change la clé de chiffrement du MFA ([procédure](configuration.md#rotation-de-la-cle-mfa)) |
 | `mysuite migrate-documents-to-s3 [--dry-run]` | Déplace les pièces stockées en base vers S3 ([procédure](../operations/deployment.md#stockage-des-pieces-s3-minio)) |
 

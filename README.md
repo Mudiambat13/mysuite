@@ -70,6 +70,8 @@ docker compose exec api mysuite seed-demo
 
 L'interface répond sur <http://localhost:8081> (`HTTP_PORT`). Les migrations s'appliquent au démarrage. Pour un déploiement réel, voir [Déploiement](docs/operations/deployment.md) ; pour un essai sur un serveur Fedora à la maison, [Hébergement Fedora](docs/operations/fedora-maison.md).
 
+Pour des essais avec un effectif réaliste, `docker compose exec api mysuite seed-bulk 1000` crée une seconde société de 1000 employés fictifs (voir [Environnement de développement](docs/developpement/environnement.md#jeu-de-donnees-volumineux)).
+
 Avec `seed-demo`, les comptes `rh@demo.test`, `paie1@demo.test`, `paie2@demo.test`, `manager@demo.test`, `employe@demo.test` et `audit@demo.test` existent avec le mot de passe `Demo-Passw0rd-2026`.
 
 ## Configuration

@@ -29,6 +29,7 @@ pub mod pdf;
 pub mod recruitment;
 pub mod reports;
 pub mod seed;
+pub mod seed_bulk;
 pub mod state;
 pub mod tenants;
 pub mod timeclock;

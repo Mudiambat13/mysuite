@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use mysuite_app::{auth::password, build_router, config::Config, seed, state::AppState};
+use mysuite_app::{auth::password, build_router, config::Config, seed, seed_bulk, state::AppState};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
@@ -71,6 +71,17 @@ async fn main() -> Result<()> {
                          ON CONFLICT (email) DO UPDATE SET is_platform_admin = TRUE")
                 .bind(&email).bind(password::hash(&pwd)?).bind(name).execute(&pool).await?;
             println!("administrateur plateforme prêt : {email}");
+        }
+        Some("seed-bulk") => {
+            let n: usize = match args.get(2) {
+                Some(v) => v
+                    .parse()
+                    .context("usage : mysuite seed-bulk [nombre d'employés, 1 à 5000]")?,
+                None => 800,
+            };
+            sqlx::migrate!("../../migrations").run(&pool).await?;
+            seed_bulk::run(&pool, n).await?;
+            println!("{n} employés FICTIFS créés (société « volume »)");
         }
         Some("seed-demo") => {
             sqlx::migrate!("../../migrations").run(&pool).await?;

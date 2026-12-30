@@ -87,6 +87,13 @@ impl Client {
             .await
             .0
     }
+
+    async fn login_with(&mut self, email: &str, password: &str) -> StatusCode {
+        self.cookie = None;
+        self.post("/auth/login", json!({"email": email, "password": password}))
+            .await
+            .0
+    }
 }
 
 async fn make_platform_admin(pool: &PgPool) {
@@ -4827,5 +4834,55 @@ async fn training_cycle_capacity_validity_and_isolation(pool: PgPool) {
             .await
             .0,
         StatusCode::NOT_FOUND
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bulk_seed_builds_a_consistent_large_company(pool: PgPool) {
+    mysuite_app::seed_bulk::run(&pool, 600).await.unwrap();
+    // Une seconde exécution est refusée plutôt que de dupliquer les données.
+    assert!(mysuite_app::seed_bulk::run(&pool, 600).await.is_err());
+    assert!(mysuite_app::seed_bulk::run(&pool, 0).await.is_err());
+
+    let (n, no_contract, bad_manager, cdd_no_end): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM employees),
+                (SELECT count(*) FROM employees e WHERE NOT EXISTS (SELECT 1 FROM contracts c WHERE c.employee_id = e.id)),
+                (SELECT count(*) FROM employees e JOIN employees m ON m.id = e.manager_id WHERE m.tenant_id <> e.tenant_id),
+                (SELECT count(*) FROM contracts WHERE contract_type = 'cdd' AND end_date IS NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((n, no_contract, bad_manager, cdd_no_end), (600, 0, 0, 0));
+
+    // Un seul contrat actif par personne, et jamais pour un employé sorti.
+    let (active_exited,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM contracts c JOIN employees e ON e.id = c.employee_id WHERE c.status = 'active' AND e.status = 'exited'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active_exited, 0);
+
+    // Les comptes fournis fonctionnent et voient l'ensemble de la société, paginé.
+    let mut hr = Client::new(&pool);
+    assert_eq!(
+        hr.login_with("rh@volume.test", mysuite_app::seed::DEMO_PASSWORD)
+            .await,
+        StatusCode::OK
+    );
+    let (st, list) = hr.get("/employees?page=1&limit=50").await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    assert_eq!(list["total"], 600);
+    assert_eq!(list["items"].as_array().unwrap().len(), 50);
+    let mut mgr = Client::new(&pool);
+    assert_eq!(
+        mgr.login_with("manager1@volume.test", mysuite_app::seed::DEMO_PASSWORD)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        mgr.get("/training/enrollments?scope=team").await.0,
+        StatusCode::OK
     );
 }

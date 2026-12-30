@@ -29,6 +29,32 @@ npm run dev                  # http://localhost:5173, /api et /health proxifiés
 
 Le mot de passe d'administrateur doit respecter les règles de force du mot de passe (12 caractères au moins, lettres et chiffres).
 
+## Jeu de données volumineux
+
+`seed-demo` crée une société de six personnes. Pour tester les listes paginées, la paie, les rapports ou les temps de réponse avec un effectif réaliste, `seed-bulk` génère une seconde société, `volume`, dans la même base :
+
+```bash
+cargo run -- seed-bulk 1000    # 1 à 5000 employés, 800 par défaut
+```
+
+La commande refuse de s'exécuter si la société existe déjà. Sur une base vide, 1000 employés sont créés en une à deux secondes. Tout est fictif.
+
+| Donnée | Contenu |
+|---|---|
+| Organisation | 6 sites, 9 départements (dont un sous-département), 11 postes |
+| Hiérarchie | 1 direction, un chef par département, environ un chef d'équipe pour 12 personnes, le reste des agents rattachés à un chef d'équipe |
+| Statuts | environ 92 % actifs, 3 % en congé, 2 % suspendus, 3 % sortis |
+| Contrats | un par personne : CDI (75 %), CDD, journalier, stage ; les CDD finissent dans les 18 mois pour alimenter les alertes ; contrats des sortis terminés |
+| Rémunération | salaire d'embauche par poste, avec une augmentation pour un tiers des anciens ; personnes à charge pour 70 % |
+| Congés | solde 2026, demandes approuvées et en attente |
+| Pointage | 10 derniers jours ouvrés pour 60 % des actifs |
+| Paie | jeu de règles démo fictif : une simulation est possible, jamais une validation |
+| Formation | 5 cours, 15 sessions passées et à venir, des inscriptions dans tous les états |
+
+Comptes (mot de passe `Demo-Passw0rd-2026`) : `rh@volume.test`, `paie1@volume.test`, `paie2@volume.test`, `audit@volume.test`, `manager1@volume.test`, `manager2@volume.test`, `employe@volume.test`. Les deux managers sont liés aux deux premiers chefs de département ; `employe@volume.test` est lié à un agent.
+
+Le générateur est déterministe (même nombre d'employés, mêmes personnes). Les dates qui dépendent d'aujourd'hui (fin des CDD, pointages, sessions de formation) suivent le jour d'exécution. Pour repartir de zéro, recréez la base : il n'y a pas de commande de suppression.
+
 ## Structure du dépôt
 
 ```text

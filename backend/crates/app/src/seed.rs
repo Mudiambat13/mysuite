@@ -27,6 +27,19 @@ async fn user(pool: &PgPool, tenant: Uuid, email: &str, name: &str, role: &str) 
     Ok(id)
 }
 
+/// Jeu de règles DÉMO : valeurs inventées, jamais approuvable. Ne correspond à aucune législation.
+pub(crate) fn demo_rule_params() -> serde_json::Value {
+    json!({
+        "rounding_scale": 2,
+        "rounding_mode": "half_up",
+        "employee_contributions": [{"code": "DEMO_SAL", "label": "Cotisation démo salarié (FICTIVE)", "rate": "0.04", "base": "gross", "ceiling": null}],
+        "employer_contributions": [{"code": "DEMO_PAT", "label": "Cotisation démo employeur (FICTIVE)", "rate": "0.08", "base": "gross", "ceiling": null}],
+        "tax_base_after_employee_contributions": true,
+        "tax": {"code": "DEMO_IMP", "label": "Impôt démo (FICTIF)", "brackets": [
+            {"upto": "500", "rate": "0.00"}, {"upto": "1500", "rate": "0.10"}, {"upto": null, "rate": "0.20"}]}
+    })
+}
+
 pub async fn demo(pool: &PgPool) -> Result<()> {
     if sqlx::query_as::<_, (i64,)>("SELECT count(*) FROM tenants WHERE slug = 'demo'")
         .fetch_one(pool)
@@ -153,16 +166,7 @@ pub async fn demo(pool: &PgPool) -> Result<()> {
     }
     sqlx::query("INSERT INTO leave_balances (tenant_id, employee_id, leave_type_id, year, entitled) VALUES ($1,$2,$3,2026,20)").bind(tenant).bind(mgr_id).bind(annual).execute(pool).await?;
 
-    // Jeu de règles DÉMO : valeurs inventées, jamais approuvable. Ne correspond à aucune législation.
-    let params = json!({
-        "rounding_scale": 2,
-        "rounding_mode": "half_up",
-        "employee_contributions": [{"code": "DEMO_SAL", "label": "Cotisation démo salarié (FICTIVE)", "rate": "0.04", "base": "gross", "ceiling": null}],
-        "employer_contributions": [{"code": "DEMO_PAT", "label": "Cotisation démo employeur (FICTIVE)", "rate": "0.08", "base": "gross", "ceiling": null}],
-        "tax_base_after_employee_contributions": true,
-        "tax": {"code": "DEMO_IMP", "label": "Impôt démo (FICTIF)", "brackets": [
-            {"upto": "500", "rate": "0.00"}, {"upto": "1500", "rate": "0.10"}, {"upto": null, "rate": "0.20"}]}
-    });
+    let params = demo_rule_params();
     sqlx::query("INSERT INTO payroll_rule_sets (tenant_id, country, name, version, effective_from, params, source, is_demo) VALUES ($1,'CD','Profil DÉMO fictif',1,'2026-01-01',$2,'AUCUNE — valeurs fictives de démonstration',TRUE)")
         .bind(tenant).bind(params).execute(pool).await?;
     Ok(())
