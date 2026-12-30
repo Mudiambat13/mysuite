@@ -329,14 +329,14 @@ html.dark .landing-header {
 
 .landing-hero-orb-one {
   top: -2.5rem;
-  right: -1.5rem;
+  right: 0;
   width: 10rem;
   height: 10rem;
 }
 
 .landing-hero-orb-two {
   bottom: -1.6rem;
-  left: -2rem;
+  left: 0;
   width: 7rem;
   height: 7rem;
   background: #eef4ff;
