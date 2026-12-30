@@ -547,7 +547,7 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
             c,
             contribution_gross,
             base_salary,
-            input.minimum_wage.map(&prorate),
+            input.minimum_wage.map(prorate),
             scale,
             mode,
         )?;
@@ -569,7 +569,7 @@ pub fn compute(input: &PayrollInput, rules: &RuleSet) -> Result<PayrollResult, P
             c,
             contribution_gross,
             base_salary,
-            input.minimum_wage.map(&prorate),
+            input.minimum_wage.map(prorate),
             scale,
             mode,
         )?;
